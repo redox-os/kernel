@@ -190,16 +190,6 @@ impl UserInner {
         }
     }
 
-    fn next_id(&self, token: &mut CleanLockToken) -> Result<u32> {
-        let idx = {
-            let mut states = self.states.lock(token.token());
-            states.states.insert(State::Placeholder)
-        };
-
-        // TODO: implement blocking?
-        u32::try_from(idx).map_err(|_| Error::new(EAGAIN))
-    }
-
     fn call(
         &self,
         ctx: CallerCtx,
@@ -215,7 +205,7 @@ impl UserInner {
             Sqe {
                 opcode: opcode as u8,
                 sqe_flags: SqeFlags::empty(),
-                tag: self.next_id(token)?,
+                tag: 0, // will be assigned
                 caller: ctx.pid as u64,
                 args: {
                     let mut a = args.args();
@@ -241,37 +231,40 @@ impl UserInner {
     fn call_inner(
         &self,
         fds: Vec<Arc<LockedFileDescription>>,
-        sqe: Sqe,
+        mut sqe: Sqe,
         caller_responsible: &mut PageSpan,
         token: &mut CleanLockToken,
         allow_direct_switch: bool,
     ) -> Result<Response> {
         {
+            let mut states_guard = self.states.lock(token.token());
+            let (states, mut token) = states_guard.token_split();
+
+            // Limit simultaneous requests to 2^32.
+            sqe.tag = u32::try_from(states.states.vacant_key()).map_err(|_| Error::new(EAGAIN))?;
+
             let current_context = context::current();
             current_context
                 .write(token.token())
                 .block("UserInner::call");
-            {
-                let mut states = self.states.lock(token.token());
-                let (states, mut token) = states.token_split();
 
-                states.states[sqe.tag as usize] = State::Waiting {
-                    context: Arc::downgrade(&current_context),
-                    fds,
-                    canceling: false,
+            // guaranteed to be inserted at the index returned by vacant_key()
+            states.states.insert(State::Waiting {
+                context: Arc::downgrade(&current_context),
+                fds,
+                canceling: false,
 
-                    // This is the part that the scheme handler will deallocate when responding. It
-                    // starts as empty, so the caller can unmap it (optimal for TLB), but is populated
-                    // the caller is interrupted by SIGKILL.
-                    callee_responsible: PageSpan::empty(),
-                };
-                self.send_sqe(&mut *states, sqe, &mut token.downgrade())?;
-            }
-
-            // TODO: faster way to wakeup schemes when it can be assumed that there will be at most
-            // one listener
-            event::trigger(self.root_id, self.scheme_id.get(), EVENT_READ, token);
+                // This is the part that the scheme handler will deallocate when responding. It
+                // starts as empty, so the caller can unmap it (optimal for TLB), but is populated
+                // if the caller is interrupted by SIGKILL.
+                callee_responsible: PageSpan::empty(),
+            });
+            self.send_sqe(&mut *states, sqe, &mut token.downgrade())?;
         }
+
+        // TODO: faster way to wakeup schemes when it can be assumed that there will be at most
+        // one listener
+        event::trigger(self.root_id, self.scheme_id.get(), EVENT_READ, token);
 
         loop {
             if allow_direct_switch && let Some(handler_context) = self.context.upgrade() {
@@ -824,26 +817,29 @@ impl UserInner {
     ) -> Result<()> {
         info!("REQUEST FMAP");
 
-        let tag = self.next_id(token)?;
         {
             let uid_gid = current_uid_gid(token);
             let mut states = self.states.lock(token.token());
             let (states, mut token) = states.token_split();
 
-            states.states[tag as usize] = State::Fmap(Arc::downgrade(&context::current()));
+            let tag = states
+                .states
+                .insert(State::Fmap(Arc::downgrade(&context::current())));
 
             self.send_sqe(
                 states,
                 Sqe {
                     opcode: Opcode::RequestMmap as u8,
                     sqe_flags: SqeFlags::empty(),
-                    tag,
+
+                    tag: tag as u32,
                     args: {
                         let mut args =
                             [id as u64, flags.bits() as u64, required_page_count as u64].args();
                         args[5] = uid_gid_hack_merge(uid_gid);
                         args
                     },
+
                     caller: { context::current().read(token.token()).pid as u64 },
                     ..Default::default()
                 },
@@ -1460,9 +1456,7 @@ impl UserScheme {
         allow_direct_switch: bool,
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        let inner = self.inner.clone();
-
-        let mut address = inner.capture_user(slice, token)?;
+        let mut address = self.inner.capture_user(slice, token)?;
         let ctx = { context::current().read(token.token()).caller_ctx() };
 
         let mut sqe_flags = SqeFlags::empty();
@@ -1477,7 +1471,7 @@ impl UserScheme {
         let mut sqe = Sqe {
             opcode: opcode as u8,
             sqe_flags,
-            tag: inner.next_id(token)?,
+            tag: 0, // will be assigned
             caller: ctx.pid as u64,
             args: {
                 let mut args = [fds[0] as u64, address.base() as u64, address.len() as u64].args();
@@ -1497,7 +1491,10 @@ impl UserScheme {
             dst[..len].copy_from_slice(&metadata[..len]);
         }
 
-        match inner.call_inner(Vec::new(), sqe, address.span(), token, allow_direct_switch) {
+        match self
+            .inner
+            .call_inner(Vec::new(), sqe, address.span(), token, allow_direct_switch)
+        {
             Ok(Response::Regular(res, _, notify_on_detach)) => {
                 address.release(token)?;
                 on_response(notify_on_detach, token);
