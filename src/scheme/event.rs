@@ -105,13 +105,13 @@ impl KernelScheme for EventScheme {
 
         // nval must be reported immediately
         let block = read_flags & O_NONBLOCK == 0 && nval_count == 0;
+        let nval_bytes = nval_count * size_of::<Event>();
 
-        let bytes_read = match queue.read(output_remain, block, token) {
-            Ok(bytes) => bytes,
-            Err(Error { errno: EAGAIN }) => return Ok(nval_count * size_of::<Event>()),
-            Err(e) => return Err(e),
+        let result = match queue.read(output_remain, block, token) {
+            Ok(bytes) => Ok(nval_bytes + bytes),
+            Err(Error { errno: EAGAIN }) => Ok(nval_bytes),
+            Err(e) => Err(e),
         };
-        let total_bytes_out = (nval_count * size_of::<Event>()) + bytes_read;
 
         if write_len > 0 {
             for chunk in input_slice.in_exact_chunks(size_of::<Event>()) {
@@ -121,7 +121,8 @@ impl KernelScheme for EventScheme {
                 }
             }
         }
-        Ok(total_bytes_out)
+
+        result
     }
 
     fn close(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {
