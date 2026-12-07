@@ -240,13 +240,6 @@ pub fn init(token: &mut CleanLockToken, kstack: Kstack) {
     }
 }
 
-// TODO: Maybe use lock tokens to forbid holding this reference across context::switch (where the
-// RefCell's borrow_mut will fail if the reference is kept?)? If so, maybe even avoid `RefCell`
-// entirely, if it can be done sufficiently rigorously and without breaking soundness?
-pub fn current() -> Ref<'static, Arc<ContextLock>> {
-    Ref::map(current_ref(), |r| r.rwlock())
-}
-
 #[cfg_attr(feature = "drop_panic", track_caller)]
 pub fn current_ref() -> Ref<'static, ArcContextLockWriteGuard> {
     let percpu = PercpuBlock::current();

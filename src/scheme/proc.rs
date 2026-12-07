@@ -33,7 +33,7 @@ use alloc::{
 use core::{
     mem::size_of,
     num::NonZeroUsize,
-    ops::DerefMut,
+    ops::{Deref, DerefMut},
     slice, str,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -209,21 +209,17 @@ impl ProcScheme {
         context: &Arc<ContextLock>,
         token: &mut CleanLockToken,
     ) -> Result<Option<(ContextHandle, bool)>> {
+        let ctx = context.read(token.token());
         Ok(Some(match path {
             "addrspace" => (
                 ContextHandle::AddrSpace {
-                    addrspace: Arc::clone(
-                        context
-                            .read(token.token())
-                            .addr_space()
-                            .map_err(|_| Error::new(ENOENT))?,
-                    ),
+                    addrspace: Arc::clone(ctx.addr_space().map_err(|_| Error::new(ENOENT))?),
                 },
                 true,
             ),
             "filetable" => (
                 ContextHandle::Filetable {
-                    filetable: Arc::downgrade(&context.read(token.token()).files),
+                    filetable: Arc::downgrade(&ctx.files),
                     binary_format: false,
                     data: Box::new([]),
                 },
@@ -231,7 +227,7 @@ impl ProcScheme {
             ),
             "filetable-binary" => (
                 ContextHandle::Filetable {
-                    filetable: Arc::downgrade(&context.read(token.token()).files),
+                    filetable: Arc::downgrade(&ctx.files),
                     binary_format: true,
                     data: Box::new([]),
                 },
@@ -247,16 +243,14 @@ impl ProcScheme {
             "open_via_dup" => (ContextHandle::OpenViaDup, false),
             "mmap-min-addr" => (
                 ContextHandle::MmapMinAddr(Arc::clone(
-                    context
-                        .read(token.token())
-                        .addr_space()
-                        .map_err(|_| Error::new(ENOENT))?,
+                    ctx.addr_space().map_err(|_| Error::new(ENOENT))?,
                 )),
                 false,
             ),
             "sched-affinity" => (ContextHandle::SchedAffinity, true),
             "status" => (ContextHandle::Status { privileged: false }, false),
             _ if path.starts_with("auth-") => {
+                drop(ctx);
                 let nonprefix = &path["auth-".len()..];
                 let next_dash = nonprefix.find('-').ok_or(Error::new(ENOENT))?;
                 let auth_fd = nonprefix[..next_dash]
@@ -319,7 +313,7 @@ impl ProcScheme {
                         );
                         return Ok((id.get(), InternalFlags::empty()));
                     }
-                    "cur-context" => Arc::clone(&*context::current()),
+                    "cur-context" => Arc::clone(context::current_ref().rwlock()),
                     _ => return Err(Error::new(ENOENT)),
                 };
 
@@ -409,7 +403,7 @@ impl KernelScheme for ProcScheme {
             id,
             Handle {
                 // TODO: placeholder
-                context: Arc::clone(&*context::current()),
+                context: Arc::clone(context::current_ref().rwlock()),
                 kind: ContextHandle::Authority,
             },
         );
@@ -925,11 +919,8 @@ impl KernelScheme for ProcScheme {
     }
 }
 fn extract_scheme_number(fd: usize, token: &mut CleanLockToken) -> Result<(KernelSchemes, usize)> {
-    let current_lock = context::current();
-    let mut current = current_lock.read(token.token());
-    let (context, mut token) = current.token_split();
-    let file_descriptor = context
-        .get_file(FileHandle::from(fd), &mut token)
+    let file_descriptor = context::current_ref()
+        .get_file(FileHandle::from(fd), &mut token.downgrade())
         .ok_or(Error::new(EBADF))?;
 
     let desc = file_descriptor.description.read(token.token());
@@ -1298,7 +1289,7 @@ impl ContextHandle {
                     }
                     ContextVerb::ForceKill => {
                         if context::is_current(&context) {
-                            //trace!("FORCEKILL SELF {} {}", context.read().debug_id, context.read().pid);
+                            //trace!("FORCEKILL SELF {} {}", context.debug_id, context.pid);
                             // The following functionality simplifies the cleanup step when detached threads
                             // terminate.
                             if let Some(post_unmap) = args.next() {
@@ -1381,7 +1372,7 @@ impl ContextHandle {
                 match context_verb {
                     ContextVerb::ForceKill => {
                         if context::is_current(&context) {
-                            //trace!("FORCEKILL SELF {} {}", context.read().debug_id, context.read().pid);
+                            //trace!("FORCEKILL SELF {} {}", context.debug_id, context.pid);
                             // The following functionality simplifies the cleanup step when detached threads
                             // terminate.
                             if let Some(post_unmap) = args.next() {
@@ -1615,9 +1606,7 @@ impl ContextHandle {
                 let verb = ProcSchemeVerb::try_from_raw(verb).ok_or(Error::new(EINVAL))?;
 
                 match verb {
-                    ProcSchemeVerb::Iopl => context::current()
-                        .write(token.token())
-                        .set_userspace_io_allowed(true),
+                    ProcSchemeVerb::Iopl => context::current_mut().set_userspace_io_allowed(true),
                     _ => return Err(Error::new(EINVAL)),
                 }
                 Ok(0)
@@ -1794,9 +1783,7 @@ fn write_env_regs(
     token: &mut CleanLockToken,
 ) -> Result<()> {
     if context::is_current(&context) {
-        context::current()
-            .write(token.token())
-            .write_current_env_regs(regs)
+        context::current_mut().write_current_env_regs(regs)
     } else {
         try_stop_context(context, token, |context, _| context.write_env_regs(regs))
     }
@@ -1804,9 +1791,7 @@ fn write_env_regs(
 
 fn read_env_regs(context: Arc<ContextLock>, token: &mut CleanLockToken) -> Result<EnvRegisters> {
     if context::is_current(&context) {
-        context::current()
-            .read(token.token())
-            .read_current_env_regs()
+        context::current_ref().read_current_env_regs()
     } else {
         try_stop_context(context, token, |context, _| context.read_env_regs())
     }

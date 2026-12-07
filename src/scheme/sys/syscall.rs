@@ -2,7 +2,7 @@ use alloc::{string::String, vec::Vec};
 use core::fmt::Write;
 
 use crate::{
-    context::contexts,
+    context,
     sync::CleanLockToken,
     syscall::{self, error::Result},
 };
@@ -13,10 +13,12 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
     {
         let mut rows = Vec::new();
         {
-            let mut contexts = contexts(token.downgrade());
+            let mut contexts = context::contexts(token.downgrade());
             let (contexts, mut token) = contexts.token_split();
             for context_ref in contexts.iter() {
-                let context = context_ref.read(token.token());
+                let Some(context) = context_ref.try_read(token.token()) else {
+                    continue;
+                };
                 rows.push((context.pid, context.name, context.current_syscall()));
             }
         }

@@ -763,7 +763,7 @@ impl UserInner {
         let tag = self.next_id(token)?;
         {
             let mut states = self.states.lock(token.token());
-            states[tag as usize] = State::Fmap(Arc::downgrade(&context::current()));
+            states[tag as usize] = State::Fmap(Arc::downgrade(context::current_ref().rwlock()));
         }
 
         self.todo.send(
@@ -777,7 +777,7 @@ impl UserInner {
                     args[5] = uid_gid_hack_merge(current_uid_gid(token));
                     args
                 },
-                caller: { context::current().read(token.token()).pid as u64 },
+                caller: { context::current_ref().pid as u64 },
                 ..Default::default()
             },
             token,
@@ -798,10 +798,8 @@ impl UserInner {
                 tag,
                 Response::Fd({
                     {
-                        let current_lock = context::current();
-                        let mut current = current_lock.read(token.token());
-                        let (context, mut token) = current.token_split();
-                        context.remove_file(FileHandle::from(fd), &mut token)
+                        context::current_ref()
+                            .remove_file(FileHandle::from(fd), &mut token.downgrade())
                     }
                     .ok_or(Error::new(EINVAL))?
                     .description
@@ -834,13 +832,10 @@ impl UserInner {
                 };
 
                 // FIXME: Description can leak if there is no additional file table space.
-                let current_lock = context::current();
-                let mut current = current_lock.read(token.token());
-                let (context, mut token) = current.token_split();
-                context.insert_file(
+                context::current_ref().insert_file(
                     FileHandle::from(dst_fd_or_ptr),
                     FileDescriptor { description },
-                    &mut token,
+                    &mut token.downgrade(),
                 );
             }
             ParsedCqe::ProvideMmap {
@@ -1056,9 +1051,7 @@ impl UserInner {
         }
 
         let (ctx, desc) = {
-            let current_lock = context::current();
-            let mut current = current_lock.read(token.token());
-            let (context, mut token) = current.token_split();
+            let mut context = context::current_mut();
             let mut files = context.files.read(token.token());
             let (files, mut token) = files.token_split();
             let desc = files.find_by_scheme(self.scheme_id, file, &mut token)?;
@@ -1391,7 +1384,7 @@ impl UserScheme {
         let inner = self.inner.clone();
 
         let mut address = inner.capture_user(slice, token)?;
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
 
         let mut sqe_flags = SqeFlags::empty();
         let mut last_arg = 0;
@@ -1480,7 +1473,7 @@ impl KernelScheme for UserScheme {
     }
 
     fn fsize(&self, file: usize, token: &mut CleanLockToken) -> Result<u64> {
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
         self.inner
             .call(
                 ctx,
@@ -1497,14 +1490,13 @@ impl KernelScheme for UserScheme {
 
     fn fchown(&self, file: usize, uid: u32, gid: u32, token: &mut CleanLockToken) -> Result<()> {
         {
-            let ctx = context::current();
-            let cx = &ctx.read(token.token());
+            let cx = context::current_ref();
             if cx.euid != 0 && (uid != cx.euid || gid != cx.egid) {
                 return Err(Error::new(EPERM));
             }
         }
 
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
         self.inner
             .call(
                 ctx,
@@ -1526,7 +1518,7 @@ impl KernelScheme for UserScheme {
         arg: usize,
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
         self.inner
             .call(
                 ctx,
@@ -1546,7 +1538,7 @@ impl KernelScheme for UserScheme {
         flags: EventFlags,
         token: &mut CleanLockToken,
     ) -> Result<EventFlags> {
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
         self.inner
             .call(
                 ctx,
@@ -1620,7 +1612,7 @@ impl KernelScheme for UserScheme {
     }
 
     fn fsync(&self, file: usize, token: &mut CleanLockToken) -> Result<()> {
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
         self.inner
             .call(
                 ctx,
@@ -1658,7 +1650,7 @@ impl KernelScheme for UserScheme {
     }
 
     fn detach(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
         self.inner.todo.send(
             Sqe {
                 opcode: Opcode::Detach as u8,
@@ -1712,7 +1704,7 @@ impl KernelScheme for UserScheme {
         }
     }
     fn kfpath(&self, file: usize, buf: UserSliceWo, token: &mut CleanLockToken) -> Result<usize> {
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
         let mut address = self.inner.capture_user(buf, token)?;
         let result = self
             .inner
@@ -1739,7 +1731,7 @@ impl KernelScheme for UserScheme {
         _stored_flags: u32,
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
 
         let mut address = self.inner.capture_user(buf, token)?;
         let result = self
@@ -1774,7 +1766,7 @@ impl KernelScheme for UserScheme {
         _stored_flags: u32,
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
 
         let mut address = self.inner.capture_user(buf, token)?;
         let result = self
@@ -1813,7 +1805,7 @@ impl KernelScheme for UserScheme {
         Err(Error::new(EBADFD))
     }
     fn kfstat(&self, file: usize, stat: UserSliceWo, token: &mut CleanLockToken) -> Result<()> {
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
         let mut address = self.inner.capture_user(stat, token)?;
         let result = self
             .inner
@@ -1862,7 +1854,7 @@ impl KernelScheme for UserScheme {
     ) -> Result<()> {
         let inner = self.inner.clone();
 
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
         let res = inner.call(
             ctx,
             Vec::new(),
@@ -1967,7 +1959,7 @@ impl KernelScheme for UserScheme {
             sendfd_flags |= SendFdFlags::EXCLUSIVE;
         }
 
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
         let len = descs.len();
         inner
             .call(
@@ -2003,7 +1995,7 @@ impl KernelScheme for UserScheme {
         if flags.contains(CallFlags::FD_UPPER) {
             recvfd_flags |= RecvFdFlags::UPPER_TBL;
         }
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
         let len = payload.len() / size_of::<usize>();
         let res = inner.call(
             ctx,
@@ -2084,7 +2076,6 @@ fn uid_gid_hack_merge([uid, gid]: [u32; 2]) -> u64 {
     u64::from(uid) | (u64::from(gid) << 32)
 }
 fn current_uid_gid(token: &mut CleanLockToken) -> [u32; 2] {
-    let ctx = context::current();
-    let p = &ctx.read(token.token());
+    let p = context::current_ref();
     [p.euid, p.egid]
 }
