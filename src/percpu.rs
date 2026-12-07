@@ -168,7 +168,6 @@ impl PercpuBlock {
     pub unsafe fn switch_arch_hook(
         &self,
         prev_guard: ArcContextLockWriteGuard,
-        next_guard: ArcContextLockWriteGuard,
         next_addrsp_guard: Option<AddrSpaceSwitchReadGuard>,
     ) {
         debug_assert_eq!(self as *const Self, PercpuBlock::current() as *const Self);

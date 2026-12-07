@@ -243,14 +243,14 @@ impl UserInner {
             // Limit simultaneous requests to 2^32.
             sqe.tag = u32::try_from(states.states.vacant_key()).map_err(|_| Error::new(EAGAIN))?;
 
-            let current_context = context::current();
-            current_context
-                .write(token.token())
-                .block("UserInner::call");
-
+            let context = {
+                let mut current_context = context::current_mut();
+                current_context.block("UserInner::call");
+                Arc::downgrade(current_context.rwlock())
+            };
             // guaranteed to be inserted at the index returned by vacant_key()
             states.states.insert(State::Waiting {
-                context: Arc::downgrade(&current_context),
+                context,
                 fds,
                 canceling: false,
 
@@ -280,7 +280,7 @@ impl UserInner {
                     |callee_responsible: &mut PageSpan, token: &mut LockToken<L1>| {
                         // If SIGKILL was found without waiting for scheme, EINTR directly. In that
                         // case, data loss doesn't matter.
-                        if context::current().read(token.token()).being_sigkilled {
+                        if context::current_ref().being_sigkilled {
                             // Callee must deallocate memory, rather than the caller. This is less optimal
                             // for TLB, but we don't really have any other choice. The scheme must be able
                             // to access the borrowed memory until it has responded to the request.
@@ -317,8 +317,7 @@ impl UserInner {
 
                             maybe_eintr?;
 
-                            context::current()
-                                .write(token.token())
+                            context::current_mut()
                                 .block("UserInner::call (woken up after cancelation request)");
 
                             // We do not want to drop the lock before blocking
@@ -334,7 +333,6 @@ impl UserInner {
                             mut callee_responsible,
                         } => {
                             let maybe_eintr = eintr_if_sigkill(&mut callee_responsible, &mut token);
-                            let current_context = context::current();
 
                             *o = State::Waiting {
                                 // Currently we treat all spurious wakeups to have the same behavior
@@ -354,8 +352,7 @@ impl UserInner {
                             // We do not want to preempt between sending the
                             // cancellation and blocking again where we might
                             // miss a wakeup.
-                            let mut preempt = PreemptGuardL1::new(&current_context, &mut token);
-                            let token = preempt.token();
+                            let preempt = PreemptGuardL1::new();
 
                             states.sqes.push_back(Sqe {
                                 opcode: Opcode::Cancel as u8,
@@ -386,9 +383,7 @@ impl UserInner {
                             // already processed the request, we will receive
                             // the actual response next and woken up again.
                             // State will be State::Responded then.
-                            context::current()
-                                .write(token.token())
-                                .block("UserInner::call (spurious wakeup)");
+                            context::current_mut().block("UserInner::call (spurious wakeup)");
                             drop(states);
                         }
 

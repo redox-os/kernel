@@ -1435,8 +1435,6 @@ pub fn page_fault_handler(
                         "OUT OF MEMORY! Killing PID {} ctx id {} {:?}",
                         ctx_guard.pid, ctx_guard.debug_id, ctx_guard.name
                     );
-                    // cannot call exit_this_context as that would trigger context switch
-                    assert!(!context::is_current(&ctx_lock));
                     ctx_guard.being_sigkilled = true;
                     ctx_guard.status = context::Status::Runnable;
                     let files = crate::syscall::exit_context_pre(&mut ctx_guard);
@@ -1465,8 +1463,10 @@ fn find_newest_killable_context(token: &mut CleanLockToken) -> Option<Arc<Contex
         let mut contexts_guard = context::contexts(token.downgrade());
         let (contexts_guard, mut token_lock) = contexts_guard.token_split();
         for ctx_lock in contexts_guard.iter() {
-            let ctx_guard = ctx_lock.read(token_lock.token());
-            if ctx_guard.being_sigkilled || ctx_guard.running || ctx_guard.euid == 0 {
+            let Some(ctx_guard) = ctx_lock.try_read(token_lock.token()) else {
+                continue;
+            };
+            if ctx_guard.being_sigkilled || ctx_guard.euid == 0 {
                 continue;
             }
             if ctx_guard.pid > newest_pid {

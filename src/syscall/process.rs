@@ -9,7 +9,7 @@ use crate::{
         context::SyscallFrame,
         file::{FileDescription, FileDescriptor, InternalFlags, KernelSchemeRef},
         memory::{AddrSpace, AddrSpaceWrapper, Grant, PageSpan},
-        ContextRef,
+        ContextLock, ContextRef, ContextWriteGuard,
     },
     event,
     sync::{CleanLockToken, RwLock, RwLockWriteGuard},
@@ -43,9 +43,7 @@ pub fn exit_this_context(excp: Option<syscall::Exception>, token: &mut CleanLock
 
 /// Prepare the context for exiting. The context address space is taken out so
 /// it will never switch to userspace while [`exit_context`] close fds later.
-pub fn exit_context_pre(
-    context: &mut RwLockWriteGuard<'_, crate::sync::L4, context::Context>,
-) -> (Option<AddrSpaceWrapper>, FdTbl) {
+pub fn exit_context_pre(context: &mut ContextWriteGuard<'_>) -> (Option<AddrSpaceWrapper>, FdTbl) {
     let (context, token) = context.token_split();
     let close_files = Arc::try_unwrap(mem::take(&mut context.files))
         .map_or_else(|_| FdTbl::new(), RwLock::into_inner);
@@ -59,7 +57,7 @@ pub fn exit_context_pre(
 
 pub fn exit_context(
     excp: Option<syscall::Exception>,
-    context_lock: Arc<RwLock<crate::sync::L4, context::Context>>,
+    context_lock: Arc<ContextLock>,
     (addrspace_opt, mut close_files): (Option<AddrSpaceWrapper>, FdTbl),
     token: &mut CleanLockToken,
 ) {
@@ -247,9 +245,8 @@ pub unsafe fn usermode_bootstrap(bootstrap: &Bootstrap, token: &mut CleanLockTok
 
     // Start in a minimal environment without any stack.
 
-    let ctx = context::current();
-    let mut lock = ctx.write(token.token());
-    let regs = &mut lock
+    let mut lock = context::current_mut();
+    let regs = lock
         .regs_mut()
         .expect("bootstrap needs registers to be available");
     {
@@ -268,9 +265,7 @@ unsafe fn bootstrap_mem(bootstrap: &crate::startup::Bootstrap) -> &'static [u8] 
 }
 
 fn insert_fd(scheme_ref: KernelSchemeRef, number: usize, token: &mut CleanLockToken) -> usize {
-    let current_lock = context::current();
-    let mut current = current_lock.read(token.token());
-    let (context, mut token) = current.token_split();
+    let context = context::current_ref();
     context
         .files
         .write(token.token())
@@ -294,7 +289,7 @@ fn insert_fd(scheme_ref: KernelSchemeRef, number: usize, token: &mut CleanLockTo
                     internal_flags: InternalFlags::empty(),
                 })),
             },
-            &mut token,
+            &mut token.downgrade(),
         )
         .expect("failed to insert fd to current context")
         .get()
