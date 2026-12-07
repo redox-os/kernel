@@ -57,9 +57,7 @@ fn try_stop_context<T>(
     callback: impl FnOnce(&mut Context, LockToken<'_, L4>) -> Result<T>,
 ) -> Result<T> {
     if context::is_current(&context_ref) {
-        let context = &mut context_ref.write(token.token());
-        let (context, token) = context.token_split();
-        return callback(context, token);
+        return callback(&mut context::current_mut(), token.downgrade());
     }
     // Stop process
     let (prev_status, mut running) = {
@@ -72,7 +70,7 @@ fn try_stop_context<T>(
                     reason: HardBlockedReason::NotYetStarted,
                 },
             ),
-            context.running,
+            context_ref.cpu_id().is_some(),
         )
     };
 
@@ -80,14 +78,10 @@ fn try_stop_context<T>(
     while running {
         context::switch(token);
 
-        running = context_ref.read(token.token()).running;
+        running = context_ref.cpu_id().is_some();
     }
 
     let mut guard = context_ref.write(token.token());
-    assert!(
-        !guard.running,
-        "process can't have been restarted, we stopped it!"
-    );
 
     let (context, l4_token) = guard.token_split();
     let ret = callback(context, l4_token);
@@ -1451,7 +1445,6 @@ impl ContextHandle {
                     RegsKind::Int => {
                         try_stop_context(context, token, |context, _| match context.regs() {
                             None => {
-                                assert!(!context.running, "try_stop_context is broken, clearly");
                                 println!(
                                     "{}:{}: Couldn't read registers from stopped process",
                                     file!(),
