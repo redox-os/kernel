@@ -34,7 +34,7 @@ use super::usercopy::UserSliceWo;
 /// SAFETY: Returns Never type, all things that implement `Drop` must be dropped manually before calling this to prevent memory leak.
 ///
 pub fn exit_this_context(excp: Option<syscall::Exception>, token: &mut CleanLockToken) -> ! {
-    let context_lock = Arc::clone(&*context::current());
+    let context_lock = Arc::clone(context::current_ref().rwlock());
     let context_files = { exit_context_pre(&mut context_lock.write(token.token())) };
     exit_context(excp, context_lock, context_files, token);
     context::switch(token);

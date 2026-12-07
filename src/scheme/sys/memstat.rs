@@ -43,7 +43,9 @@ fn inner_maps(fpath_user: UserSliceRw, token: &mut CleanLockToken) -> Result<Vec
         let (contexts, mut token) = contexts.token_split();
 
         for context_ref in contexts.iter() {
-            let context = context_ref.read(token.token());
+            let Some(context) = context_ref.try_read(token.token()) else {
+                continue;
+            };
             let pid: usize = context.pid.into();
             let addr_space = context.addr_space().cloned();
             drop(context);
