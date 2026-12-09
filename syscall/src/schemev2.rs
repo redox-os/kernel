@@ -135,7 +135,10 @@ pub enum Opcode {
     Fevent = 11, // fd, requested mask
     Sendfd = 12,
     Fpath = 13, // fd, buf_ptr, buf_len
+
+    #[deprecated = "no longer sent"]
     Frename = 14,
+
     Fstat = 15,     // fd, buf_ptr, buf_len
     Fstatvfs = 16,  // fd, buf_ptr, buf_len
     Fsync = 17,     // fd
@@ -155,7 +158,10 @@ pub enum Opcode {
     Call = 28,
 
     OpenAt = 29, // fd, buf_ptr, buf_len, flags
+
+    #[deprecated = "no longer sent"]
     Flink = 30,
+
     Recvfd = 31,
 
     UnlinkAt = 32, // fd, path_ptr, path_len (utf8), flags
@@ -181,7 +187,10 @@ impl Opcode {
             11 => Fevent,
             12 => Sendfd,
             13 => Fpath,
+
+            #[allow(deprecated)]
             14 => Frename,
+
             15 => Fstat,
             16 => Fstatvfs,
             17 => Fsync,
@@ -200,6 +209,7 @@ impl Opcode {
             28 => Call,
 
             29 => OpenAt,
+            #[allow(deprecated)]
             30 => Flink,
             31 => Recvfd,
 

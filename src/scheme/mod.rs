@@ -721,24 +721,6 @@ pub trait KernelScheme: Send + Sync + 'static {
     ) -> Result<EventFlags> {
         Ok(EventFlags::empty())
     }
-    fn flink(
-        &self,
-        id: usize,
-        new_path: &str,
-        caller_ctx: CallerCtx,
-        token: &mut CleanLockToken,
-    ) -> Result<()> {
-        Err(Error::new(EBADF))
-    }
-    fn frename(
-        &self,
-        id: usize,
-        new_path: &str,
-        caller_ctx: CallerCtx,
-        token: &mut CleanLockToken,
-    ) -> Result<()> {
-        Err(Error::new(EBADF))
-    }
     fn fcntl(
         &self,
         id: usize,
