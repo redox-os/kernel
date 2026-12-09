@@ -1565,64 +1565,6 @@ impl KernelScheme for UserScheme {
             .map(EventFlags::from_bits_truncate)
     }
 
-    fn flink(
-        &self,
-        file: usize,
-        path: &str,
-        ctx: CallerCtx,
-        token: &mut CleanLockToken,
-    ) -> Result<()> {
-        let mut address = self.inner.copy_and_capture_tail(path.as_bytes(), token)?;
-        match self.inner.call(
-            ctx,
-            Vec::new(),
-            Opcode::Flink,
-            [file, address.base(), address.len()],
-            address.span(),
-            token,
-            DEF_ALLOW_DIRECT_SWITCH,
-        ) {
-            Ok(res) => {
-                address.release(token)?;
-                res.into_regular()
-            }
-            Err(err) => {
-                let _ = address.release(token);
-                Err(err)
-            }
-        }?;
-        Ok(())
-    }
-
-    fn frename(
-        &self,
-        file: usize,
-        path: &str,
-        ctx: CallerCtx,
-        token: &mut CleanLockToken,
-    ) -> Result<()> {
-        let mut address = self.inner.copy_and_capture_tail(path.as_bytes(), token)?;
-        match self.inner.call(
-            ctx,
-            Vec::new(),
-            Opcode::Frename,
-            [file, address.base(), address.len()],
-            address.span(),
-            token,
-            DEF_ALLOW_DIRECT_SWITCH,
-        ) {
-            Ok(res) => {
-                address.release(token)?;
-                res.into_regular()
-            }
-            Err(err) => {
-                let _ = address.release(token);
-                Err(err)
-            }
-        }?;
-        Ok(())
-    }
-
     fn fsync(&self, file: usize, token: &mut CleanLockToken) -> Result<()> {
         let ctx = { context::current().read(token.token()).caller_ctx() };
         self.inner
