@@ -8,7 +8,7 @@ use crate::{
     context::{
         context::SyscallFrame,
         file::{FileDescription, FileDescriptor, InternalFlags, KernelSchemeRef},
-        memory::{AddrSpace, Grant, PageSpan},
+        memory::{AddrSpace, AddrSpaceWrapper, Grant, PageSpan},
         ContextLock, ContextRef,
     },
     event,
@@ -35,41 +35,27 @@ use super::usercopy::UserSliceWo;
 ///
 pub fn exit_this_context(excp: Option<syscall::Exception>, token: &mut CleanLockToken) -> ! {
     let context_lock = Arc::clone(context::current_ref().rwlock());
-    exit_context(excp, token, context_lock);
+    let res = prep_exit_context(&mut context::current_mut());
+    exit_context(res, token, context_lock);
+    post_exit_context(&mut context::current_mut(), excp);
     context::switch(token);
     unreachable!();
 }
 
 pub fn exit_context(
-    excp: Option<syscall::Exception>,
+    (mut close_files, addrspace_opt, owner): (
+        FdTbl,
+        Option<AddrSpaceWrapper>,
+        Option<NonZeroUsize>,
+    ),
     token: &mut CleanLockToken,
     context_lock: Arc<ContextLock>,
 ) {
-    let (addrspace_opt, mut close_files) = {
-        let mut context = context_lock.write(token.token());
-        let (context, token) = context.token_split();
-        let close_files = Arc::try_unwrap(mem::take(&mut context.files))
-            .map_or_else(|_| FdTbl::new(), RwLock::into_inner);
-        let addrspace_opt = context
-            .set_addr_space(None, token)
-            .and_then(|a| Arc::try_unwrap(a).ok());
-        drop(mem::replace(&mut context.syscall_head, SyscallFrame::Dummy));
-        drop(mem::replace(&mut context.syscall_tail, SyscallFrame::Dummy));
-        (addrspace_opt, close_files)
-    };
-
     // Files must be closed while context is valid so that messages can be passed
     close_files.force_close_all(token);
     if let Some(addrspace) = addrspace_opt {
         addrspace.into_drop(token);
     }
-    // TODO: Should status == Status::HardBlocked be handled differently?
-    let owner = {
-        let mut guard = context_lock.write(token.token());
-        guard.status = context::Status::Dead { excp };
-
-        guard.owner_proc_id
-    };
     if let Some(owner) = owner {
         event::trigger(
             GlobalSchemes::Proc.scheme_id(),
@@ -89,6 +75,24 @@ pub fn exit_context(
         drop(context_ref);
     }
     drop(close_files);
+}
+
+pub fn prep_exit_context(
+    context: &mut context::Context,
+) -> (FdTbl, Option<AddrSpaceWrapper>, Option<NonZeroUsize>) {
+    let close_files = Arc::try_unwrap(mem::take(&mut context.files))
+        .map_or_else(|_| FdTbl::new(), RwLock::into_inner);
+    let addrspace_opt = context
+        .set_addr_space(None)
+        .and_then(|a| Arc::try_unwrap(a).ok());
+    drop(mem::replace(&mut context.syscall_head, SyscallFrame::Dummy));
+    drop(mem::replace(&mut context.syscall_tail, SyscallFrame::Dummy));
+    (close_files, addrspace_opt, context.owner_proc_id)
+}
+
+pub fn post_exit_context(context: &mut context::Context, excp: Option<syscall::Exception>) {
+    // TODO: Should status == Status::HardBlocked be handled differently?
+    context.status = context::Status::Dead { excp };
 }
 
 pub fn mprotect(

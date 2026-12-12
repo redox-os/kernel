@@ -164,7 +164,6 @@ pub struct Context {
     /// All contexts except kmain will primarily live in userspace, and enter the kernel only when
     /// interrupts or syscalls occur. This flag is set for all contexts but kmain.
     pub userspace: bool,
-    pub being_sigkilled: bool,
     pub fmap_ret: Option<Frame>,
     /// Priority
     pub prio: usize,
@@ -251,7 +250,6 @@ impl Context {
             rem_slice: 0,
             is_active: false,
             queue_key: None,
-            being_sigkilled: false,
             owner_proc_id,
 
             euid: 0,
@@ -384,16 +382,15 @@ impl Context {
     }
     pub fn set_addr_space(
         &mut self,
-        addr_space: Option<Arc<AddrSpaceWrapper>>,
-        token: LockToken<L4>,
+        addr_space: Option<(Arc<AddrSpaceWrapper>, LockToken<L4>)>,
     ) -> Option<Arc<AddrSpaceWrapper>> {
-        if let (Some(old), Some(new)) = (&self.addr_space, &addr_space)
+        if let (Some(old), Some((new, _))) = (&self.addr_space, &addr_space)
             && Arc::ptr_eq(old, new)
         {
-            return addr_space;
+            return addr_space.map(|(addr, _)| addr);
         };
 
-        if self.is_current_context() {
+        let addr_space = if self.is_current_context() {
             // TODO: Share more code with context::arch::switch_to.
             let this_percpu = PercpuBlock::current();
 
@@ -412,22 +409,28 @@ impl Context {
 
             let _old_addrsp = mem::replace(
                 &mut *this_percpu.current_addrsp.borrow_mut(),
-                addr_space.clone(),
+                addr_space.as_ref().map(|(addr, _)| addr.clone()),
             );
 
             match addr_space {
-                Some(ref new) => {
+                Some((new, token)) => {
                     new.used_by.atomic_set(this_percpu.cpu_id);
                     let new_addrsp = new.acquire_read(token);
                     unsafe {
                         new_addrsp.table.utable.make_current();
                     }
+                    drop(new_addrsp);
+                    Some(new)
                 }
                 _ => unsafe {
                     crate::memory::RmmA::set_table(rmm::TableKind::User, empty_cr3());
+                    None
                 },
             }
-        }
+        } else {
+            // it is impossible to reach this code while being running
+            addr_space.map(|(addr, _)| addr)
+        };
 
         core::mem::replace(&mut self.addr_space, addr_space)
     }
@@ -497,6 +500,8 @@ pub struct ContextLock {
     inner: RwLock<L4, Context>,
     running_cpu: AtomicU32,
     wakeup_pending: AtomicBool,
+    kill_request: AtomicBool,
+    stop_requests: AtomicU32,
 }
 
 impl ContextLock {
@@ -505,6 +510,8 @@ impl ContextLock {
             inner: RwLock::new(context),
             running_cpu: AtomicU32::new(LogicalCpuId::NONE.into()),
             wakeup_pending: AtomicBool::new(false),
+            kill_request: AtomicBool::new(false),
+            stop_requests: AtomicU32::new(0),
         }
     }
 
@@ -513,6 +520,26 @@ impl ContextLock {
     pub fn cpu_id(&self) -> Option<LogicalCpuId> {
         let cpu = self.running_cpu.load(Ordering::SeqCst);
         (cpu != LogicalCpuId::NONE.into()).then(|| cpu.into())
+    }
+
+    pub fn is_stop_requested(&self) -> bool {
+        (self.stop_requests.load(Ordering::Acquire)) > 0
+    }
+
+    pub fn inc_stop_request(&self) -> u32 {
+        self.stop_requests.fetch_add(1, Ordering::AcqRel)
+    }
+
+    pub fn dec_stop_request(&self) -> u32 {
+        self.stop_requests.fetch_sub(1, Ordering::AcqRel)
+    }
+
+    pub fn is_kill_requested(&self) -> bool {
+        self.kill_request.load(Ordering::Acquire)
+    }
+
+    pub fn set_request_killed(&self) {
+        self.kill_request.store(true, Ordering::Release)
     }
 
     pub fn set_cpu_id(&self, cpu_id: LogicalCpuId) {
@@ -566,7 +593,7 @@ impl ContextLock {
 
     /// Call f() if write granted or keep retrying until the context running
     #[cfg_attr(feature = "busy_panic", track_caller)]
-    pub fn write_unless_running<R>(
+    pub fn write_unless_running<const WAKEUP: bool, R>(
         &self,
         token: &mut LockToken<'_, L3>,
         f: impl FnOnce(&mut Context) -> R,
@@ -576,12 +603,16 @@ impl ContextLock {
         let mut i = crate::sync::DEADLOCK_SPIN_CAP;
 
         loop {
-            self.set_wakeup_pending(true);
+            if WAKEUP {
+                self.set_wakeup_pending(true);
+            }
             if self.cpu_id().is_some() {
                 return None;
             }
             if let Some(mut guard) = self.try_write(token.token()) {
-                self.set_wakeup_pending(false);
+                if WAKEUP {
+                    self.set_wakeup_pending(false);
+                }
                 return Some(f(&mut guard));
             }
 
@@ -592,6 +623,38 @@ impl ContextLock {
                 i -= 1;
                 if i == 0 {
                     panic!("Deadlock at write_unless_running may have triggered");
+                }
+            }
+        }
+    }
+
+    /// Call f() if write granted or keep retrying until the context running.
+    /// Does not actually try waking up the thread.
+    #[cfg_attr(feature = "busy_panic", track_caller)]
+    pub fn read_unless_running<R>(
+        &self,
+        token: &mut LockToken<'_, L3>,
+        f: impl FnOnce(&Context) -> R,
+    ) -> Option<R> {
+        let my_percpu = PercpuBlock::current();
+        #[cfg(feature = "busy_panic")]
+        let mut i = crate::sync::DEADLOCK_SPIN_CAP;
+
+        loop {
+            if self.cpu_id().is_some() {
+                return None;
+            }
+            if let Some(guard) = self.try_read(token.token()) {
+                return Some(f(&guard));
+            }
+
+            my_percpu.maybe_handle_tlb_shootdown();
+            core::hint::spin_loop();
+            #[cfg(feature = "busy_panic")]
+            {
+                i -= 1;
+                if i == 0 {
+                    panic!("Deadlock at read_unless_running may have triggered");
                 }
             }
         }
@@ -631,40 +694,6 @@ impl ContextLock {
         }
     }
 
-    pub fn write<'a, LP: Lower<L4> + 'a>(
-        self: &'a Arc<Self>,
-        mut token: LockToken<'a, LP>,
-    ) -> ContextWriteGuard<'a> {
-        if crate::context::is_current(self) {
-            return ContextWriteGuard::Current(
-                crate::context::current_mut(),
-                LockToken::downgraded(token),
-            );
-        }
-
-        let my_percpu = crate::percpu::PercpuBlock::current();
-        #[cfg(feature = "busy_panic")]
-        let mut i = crate::sync::ordered::DEADLOCK_SPIN_CAP;
-
-        loop {
-            match self.inner.try_write_err(token) {
-                Ok(guard) => return ContextWriteGuard::Locked(guard),
-                Err(t) => token = t,
-            }
-
-            my_percpu.maybe_handle_tlb_shootdown();
-            core::hint::spin_loop();
-
-            #[cfg(feature = "busy_panic")]
-            {
-                i -= 1;
-                if i == 0 {
-                    panic!("Deadlock at write_context may have triggered");
-                }
-            }
-        }
-    }
-
     pub fn try_read<'a, LP: Lower<L4> + 'a>(
         self: &'a Arc<Self>,
         mut token: LockToken<'a, LP>,
@@ -678,6 +707,22 @@ impl ContextLock {
             None
         } else {
             self.inner.try_read(token).map(ContextReadGuard::Locked)
+        }
+    }
+
+    pub fn try_write<'a, LP: Lower<L4> + 'a>(
+        self: &'a Arc<Self>,
+        mut token: LockToken<'a, LP>,
+    ) -> Option<ContextWriteGuard<'a>> {
+        if crate::context::is_current(self) {
+            Some(ContextWriteGuard::Current(
+                crate::context::current_mut(),
+                LockToken::downgraded(token),
+            ))
+        } else if self.cpu_id().is_some() {
+            None
+        } else {
+            self.inner.try_write(token).map(ContextWriteGuard::Locked)
         }
     }
 }
@@ -707,7 +752,13 @@ impl ArcContextLockWriteGuard {
 
     /// Block the current context
     pub fn block(&mut self, reason: &'static str) -> bool {
-        self.rwlock().set_wakeup_pending(false);
+        {
+            let rwlock = self.rwlock();
+            if rwlock.is_kill_requested() {
+                return false;
+            }
+            rwlock.set_wakeup_pending(false);
+        }
         self.guard.block(reason)
     }
 }
@@ -979,7 +1030,7 @@ impl FdTbl {
         Ok(())
     }
 
-    fn insert_file(&mut self, i: FileHandle, file: FileDescriptor) -> Option<FileHandle> {
+    pub fn insert_file(&mut self, i: FileHandle, file: FileDescriptor) -> Option<FileHandle> {
         let index = i.get();
         let is_occupied = self.is_occupied(index);
 

@@ -659,6 +659,10 @@ fn select_next_context(
             continue;
         }
 
+        if context_lock.is_stop_requested() {
+            continue;
+        }
+
         let mut owned_guard: Option<ArcContextLockWriteGuard> = None;
         let guard: &mut Context = if next_is_current_ctxt {
             cur_context_guard.as_deref_mut().unwrap()
@@ -1080,26 +1084,22 @@ fn try_direct_switch_back(
     schedule_time: u128,
     token: &mut CleanLockToken,
 ) -> bool {
-    let (prev_guard, mut next_guard) = {
-        let current = unsafe { percpu.switch_internals.take_current_context() };
-        let sched = Ref::map(percpu.switch_internals.sched_ctxt.borrow(), |c| {
-            c.as_ref().expect("no sched context")
-        });
+    let next_lock = {
+        let sched = percpu.switch_internals.sched_ctxt.borrow();
+        let sched = sched.as_ref().expect("no sched context");
 
         // Not meaningful to switch back to itself.
-        if Arc::ptr_eq(&current, &sched) {
-            unsafe {
-                percpu
-                    .switch_internals
-                    .set_current_context(current.write_arc())
-            };
+        if Arc::ptr_eq(context::current_ref().rwlock(), sched) {
             return false;
         }
+        Arc::clone(sched)
+    };
 
-        let next_lock = Arc::clone(&sched);
-        let prev_lock = current;
-
-        unsafe { write_two_arcs(&prev_lock, &next_lock) }
+    if next_lock.cpu_id().is_some() {
+        return false;
+    }
+    let Some(mut next_guard) = (unsafe { next_lock.try_write_arc() }) else {
+        return false;
     };
 
     // True by definition, as we pick sched_ctxt specifically to switch back to.
@@ -1107,25 +1107,32 @@ fn try_direct_switch_back(
     // False by the above ptr_eq check
     let next_is_current_context = false;
 
-    if !matches!(
-        update_runnable(
-            &mut next_guard,
-            percpu.cpu_id,
-            schedule_time,
-            next_is_current_sched,
-            next_is_current_context,
-        ),
-        UpdateResult::CanSwitch
-    ) {
-        unsafe { percpu.switch_internals.set_current_context(prev_guard) };
+    if next_guard.rwlock().is_stop_requested()
+        || !matches!(
+            update_runnable(
+                &mut next_guard,
+                percpu.cpu_id,
+                schedule_time,
+                next_is_current_sched,
+                next_is_current_context,
+            ),
+            UpdateResult::CanSwitch
+        )
+    {
         return false;
     }
 
-    let addr_space = next_guard
-        .addr_space()
-        .ok()
-        .map(|addrsp| unsafe { AddrSpaceSwitchReadGuard::new(addrsp.inner.read(token.token())) });
+    let addr_space = match next_guard.addr_space() {
+        Ok(addrsp) => {
+            let Some(guard) = addrsp.inner.try_read(token.token()) else {
+                return false;
+            };
+            Some(unsafe { AddrSpaceSwitchReadGuard::new(guard) })
+        }
+        Err(_) => None,
+    };
 
+    let prev_guard = unsafe { percpu.switch_internals.take_current_context_guard() };
     let was_idle = Arc::ptr_eq(
         prev_guard.rwlock(),
         percpu.switch_internals.idle_ctxt.borrow().as_ref().unwrap(),
@@ -1186,16 +1193,18 @@ pub fn direct_switch_to(
         &next_context,
     );
 
-    if !matches!(
-        update_runnable(
-            &mut next_context_guard,
-            percpu.cpu_id,
-            schedule_time,
-            next_is_current_sched,
-            next_is_current_ctxt,
-        ),
-        UpdateResult::CanSwitch
-    ) {
+    if next_context_guard.rwlock().is_stop_requested()
+        || !matches!(
+            update_runnable(
+                &mut next_context_guard,
+                percpu.cpu_id,
+                schedule_time,
+                next_is_current_sched,
+                next_is_current_ctxt,
+            ),
+            UpdateResult::CanSwitch
+        )
+    {
         drop(next_context_guard);
         return switch_inner(percpu, schedule_time, token);
     }
@@ -1497,18 +1506,6 @@ impl ContextSwitchPercpu {
     /// # Safety
     /// This function is unsafe as it modifies the context state directly.
     #[cfg_attr(feature = "drop_panic", track_caller)]
-    pub unsafe fn take_current_context(&self) -> Arc<ContextLock> {
-        self.current_ctxt_ptr.set(core::ptr::null());
-        let guard = self
-            .current_ctxt
-            .take()
-            .expect("no current context present");
-        let arc = Arc::clone(guard.rwlock());
-        drop(guard);
-        arc
-    }
-
-    #[cfg_attr(feature = "drop_panic", track_caller)]
     pub unsafe fn take_current_context_guard(&self) -> ArcContextLockWriteGuard {
         self.current_ctxt_ptr.set(core::ptr::null());
         self.current_ctxt
@@ -1642,7 +1639,7 @@ mod tests {
                 },
             );
             let mut token = unsafe { CleanLockToken::new() };
-            let mut task = task.write(token.token());
+            let mut task = task.try_write(token.token()).unwrap();
             assert!(task.queue_key.is_none());
             task.queue_key = Some(key);
         }

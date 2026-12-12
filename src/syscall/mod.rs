@@ -286,7 +286,7 @@ pub fn syscall(
     let percpu = PercpuBlock::current();
     percpu.inside_syscall.set(false);
 
-    if crate::context::current_ref().being_sigkilled {
+    if crate::context::current_ref().rwlock().is_kill_requested() {
         exit_this_context(None, token);
     }
 

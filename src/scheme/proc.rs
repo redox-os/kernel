@@ -4,7 +4,7 @@ use crate::{
         context::{HardBlockedReason, LockedFdTbl, SignalState},
         file::InternalFlags,
         memory::{handle_notify_files, AddrSpace, AddrSpaceWrapper, Grant, PageSpan, UnmapVec},
-        unblock_context, wakeup_context, Context, ContextLock, Status,
+        try_stop_context, unblock_context, wakeup_context, Context, ContextLock, Status,
     },
     memory::{Page, VirtualAddress, PAGE_SIZE},
     numa, ptrace,
@@ -49,54 +49,6 @@ fn read_from(dst: UserSliceWo, src: &[u8], offset: u64) -> Result<usize> {
         .and_then(|o| src.get(o..))
         .unwrap_or(&[]);
     dst.copy_common_bytes_from_slice(avail_src)
-}
-
-fn try_stop_context<T>(
-    context_ref: Arc<ContextLock>,
-    token: &mut CleanLockToken,
-    callback: impl FnOnce(&mut Context, LockToken<'_, L4>) -> Result<T>,
-) -> Result<T> {
-    if context::is_current(&context_ref) {
-        return callback(&mut context::current_mut(), token.downgrade());
-    }
-    // Stop process
-    let (prev_status, mut running) = {
-        let mut context = context_ref.write(token.token());
-
-        (
-            core::mem::replace(
-                &mut context.status,
-                context::Status::HardBlocked {
-                    reason: HardBlockedReason::NotYetStarted,
-                },
-            ),
-            context_ref.cpu_id().is_some(),
-        )
-    };
-
-    // Wait until stopped
-    while running {
-        context::switch(token);
-
-        running = context_ref.cpu_id().is_some();
-    }
-
-    let mut guard = context_ref.write(token.token());
-
-    let (context, l4_token) = guard.token_split();
-    let ret = callback(context, l4_token);
-
-    context.status = prev_status;
-
-    let cpu_id = context.cpu_id;
-
-    let wake = context.status.is_runnable();
-    drop(guard);
-    if wake {
-        wakeup_context(&context_ref, cpu_id, &mut token.downgrade());
-    }
-
-    ret
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -209,26 +161,22 @@ impl ProcScheme {
         context: &Arc<ContextLock>,
         token: &mut CleanLockToken,
     ) -> Result<Option<(ContextHandle, bool)>> {
-        let ctx = context.read(token.token());
         Ok(Some(match path {
             "addrspace" => (
                 ContextHandle::AddrSpace {
-                    addrspace: Arc::clone(ctx.addr_space().map_err(|_| Error::new(ENOENT))?),
+                    addrspace: Arc::clone(
+                        context
+                            .read(token.token())
+                            .addr_space()
+                            .map_err(|_| Error::new(ENOENT))?,
+                    ),
                 },
                 true,
             ),
-            "filetable" => (
+            "filetable" | "filetable-binary" => (
                 ContextHandle::Filetable {
-                    filetable: Arc::downgrade(&ctx.files),
-                    binary_format: false,
-                    data: Box::new([]),
-                },
-                true,
-            ),
-            "filetable-binary" => (
-                ContextHandle::Filetable {
-                    filetable: Arc::downgrade(&ctx.files),
-                    binary_format: true,
+                    filetable: Arc::downgrade(&context.read(token.token()).files),
+                    binary_format: matches!(path, "filetable-binary"),
                     data: Box::new([]),
                 },
                 true,
@@ -243,14 +191,16 @@ impl ProcScheme {
             "open_via_dup" => (ContextHandle::OpenViaDup, false),
             "mmap-min-addr" => (
                 ContextHandle::MmapMinAddr(Arc::clone(
-                    ctx.addr_space().map_err(|_| Error::new(ENOENT))?,
+                    context
+                        .read(token.token())
+                        .addr_space()
+                        .map_err(|_| Error::new(ENOENT))?,
                 )),
                 false,
             ),
             "sched-affinity" => (ContextHandle::SchedAffinity, true),
             "status" => (ContextHandle::Status { privileged: false }, false),
             _ if path.starts_with("auth-") => {
-                drop(ctx);
                 let nonprefix = &path["auth-".len()..];
                 let next_dash = nonprefix.find('-').ok_or(Error::new(ENOENT))?;
                 let auth_fd = nonprefix[..next_dash]
@@ -303,7 +253,7 @@ impl ProcScheme {
                     "new-context" => {
                         let id = NonZeroUsize::new(NEXT_ID.fetch_add(1, Ordering::Relaxed))
                             .ok_or(Error::new(EMFILE))?;
-                        let context = context::spawn(true, Some(id), ret, token)?;
+                        let context = context::spawn(true, Some(id), ret, token, |_| {})?;
                         HANDLES.write(token.token()).insert(
                             id.get(),
                             Handle {
@@ -439,7 +389,7 @@ impl KernelScheme for ProcScheme {
                         arg1,
                     },
             } => {
-                let old_ctx = try_stop_context(context, token, |context, token| {
+                let old_ctx = try_stop_context(&context, token, |context, token| {
                     let regs = context.regs_mut().ok_or(Error::new(EBADFD))?;
                     regs.set_instr_pointer(new_ip);
                     regs.set_stack_pointer(new_sp);
@@ -450,7 +400,7 @@ impl KernelScheme for ProcScheme {
                     ))]
                     regs.set_arg1(arg1);
 
-                    Ok(context.set_addr_space(Some(new), token))
+                    Ok(context.set_addr_space(Some((new, token))))
                 })?;
                 if let Some(old_ctx) = old_ctx
                     && let Some(addrspace) = Arc::into_inner(old_ctx)
@@ -475,7 +425,10 @@ impl KernelScheme for ProcScheme {
                 kind: ContextHandle::AwaitingFiletableChange { new_ft },
                 context,
             } => {
-                context.write(token.token()).files = new_ft;
+                let old_ft = try_stop_context(&context, token, |ctx, _| {
+                    Ok(core::mem::replace(&mut ctx.files, new_ft))
+                })?;
+                drop(old_ft);
             }
             _ => (),
         }
@@ -564,33 +517,25 @@ impl KernelScheme for ProcScheme {
                 Ok(result_base.start_address().data())
             }
             ContextHandle::Sighandler => {
-                let context = context.read(token.token());
-                // let (context, token) = context.token_split();
-                let sig = context.sig.as_ref().ok_or(Error::new(EBADF))?;
-                let frame = match map.offset {
-                    // tctl
-                    0 => &sig.thread_control,
-                    // pctl
-                    PAGE_SIZE => &sig.proc_control,
-                    _ => return Err(Error::new(EINVAL)),
-                };
+                let frame = try_stop_context(context, token, |ctx, _| {
+                    let sig = ctx.sig.as_ref().ok_or(Error::new(EBADF))?;
+                    let frame = match map.offset {
+                        // tctl
+                        0 => sig.thread_control.get(),
+                        // pctl
+                        PAGE_SIZE => sig.proc_control.get(),
+                        _ => return Err(Error::new(EINVAL)),
+                    };
+                    Ok(frame)
+                })?;
                 // TODO: Allocated or AllocatedShared?
                 let addrsp = AddrSpace::current()?;
-                // TODO: Lock ordering violation
-                let mut token = unsafe { CleanLockToken::new() };
                 let page = addrsp.acquire_write(token.downgrade()).mmap_anywhere(
                     &addrsp,
                     NonZeroUsize::new(1).unwrap(),
                     MapFlags::PROT_READ | MapFlags::PROT_WRITE,
                     |page, flags, mapper, flusher| {
-                        Grant::allocated_shared_one_page(
-                            frame.get(),
-                            page,
-                            flags,
-                            mapper,
-                            flusher,
-                            false,
-                        )
+                        Grant::allocated_shared_one_page(frame, page, flags, mapper, flusher, false)
                     },
                 )?;
                 Ok(page.start_address().data())
@@ -628,16 +573,12 @@ impl KernelScheme for ProcScheme {
             return Err(Error::new(EINVAL));
         }
         let id = fds[0];
-        // TODO: simplify
         let handle = {
             let handles = HANDLES.read(token.token());
-            let handle = handles.get(&id).ok_or(Error::new(EBADF))?;
-            handle.clone()
+            handles.get(&id).ok_or(Error::new(EBADF))?.clone()
         };
 
-        handle
-            .kind
-            .kcall(fds, payload, flags, metadata, &handle.context, token)
+        handle.kind.kcall(fds, payload, flags, metadata, token)
     }
     fn kwriteoff(
         &self,
@@ -653,8 +594,7 @@ impl KernelScheme for ProcScheme {
         // Don't hold a global lock during the context switch later on
         let handle = {
             let handles = HANDLES.read(token.token());
-            let handle = handles.get(&id).ok_or(Error::new(EBADF))?;
-            handle.clone()
+            handles.get(&id).ok_or(Error::new(EBADF))?.clone()
         };
 
         let Handle { context, kind } = handle;
@@ -878,40 +818,36 @@ impl KernelScheme for ProcScheme {
         metadata: &[u64],
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        let context = {
-            let mut handles = HANDLES.read(token.token());
-            let (handles, _token) = handles.token_split();
-            let handle = handles.get(&id).unwrap();
-
-            let Handle { context, kind } = handle;
-
-            if let ContextHandle::Filetable { .. } | ContextHandle::NewFiletable { .. } = &kind {
-                context.clone()
-            } else {
-                return Err(Error::new(EBADF));
+        let filetable = {
+            let handles = HANDLES.read(token.token());
+            let handle = handles.get(&id).ok_or(Error::new(EBADF))?;
+            match &handle.kind {
+                ContextHandle::Filetable { filetable, .. } => {
+                    filetable.upgrade().ok_or(Error::new(EOWNERDEAD))?
+                }
+                ContextHandle::NewFiletable { filetable, .. } => Arc::clone(filetable),
+                _ => return Err(Error::new(EBADF)),
             }
         };
 
         let target_fd = metadata.first().ok_or(Error::new(EINVAL))?;
 
         if let Some(file) = {
-            let mut context = context.read(token.token());
-            let (context, mut token) = context.token_split();
-            context.remove_file(FileHandle(*target_fd as usize), &mut token.token())
+            filetable
+                .write(token.token())
+                .remove_file(FileHandle(*target_fd as usize))
         } {
             file.close(token)?;
         }
 
         let file = descs.first().unwrap();
-        let mut context = context.write(token.token());
-        let (context, mut token) = context.token_split();
-        context
+        filetable
+            .write(token.token())
             .insert_file(
                 FileHandle(usize::try_from(*target_fd).map_err(|_| Error::new(EBADFD))?),
                 context::file::FileDescriptor {
                     description: file.clone(),
                 },
-                &mut token,
             )
             .ok_or(Error::new(EMFILE))?;
 
@@ -1023,7 +959,7 @@ impl ContextHandle {
                 RegsKind::Float => {
                     let regs = unsafe { buf.read_exact::<FloatRegisters>()? };
 
-                    try_stop_context(context, token, |context, _| {
+                    try_stop_context(&context, token, |context, _| {
                         // NOTE: The kernel will never touch floats
 
                         // Ignore the rare case of floating point
@@ -1036,7 +972,7 @@ impl ContextHandle {
                 RegsKind::Int => {
                     let regs = unsafe { buf.read_exact::<IntRegisters>()? };
 
-                    try_stop_context(context, token, |context, _| match context.regs_mut() {
+                    try_stop_context(&context, token, |context, _| match context.regs_mut() {
                         None => {
                             println!(
                                 "{}:{}: Couldn't read registers from stopped process",
@@ -1054,7 +990,7 @@ impl ContextHandle {
                 }
                 RegsKind::Env => {
                     let regs = unsafe { buf.read_exact::<EnvRegisters>()? };
-                    write_env_regs(context, regs, token)?;
+                    write_env_regs(&context, regs, token)?;
                     Ok(size_of::<EnvRegisters>())
                 }
             },
@@ -1082,7 +1018,8 @@ impl ContextHandle {
                         }
                     };
 
-                    let addrsp = Arc::clone(context.read(token.token()).addr_space()?);
+                    let addrsp =
+                        try_stop_context(&context, token, |c, _| Ok(Arc::clone(c.addr_space()?)))?;
 
                     Some(SignalState {
                         threadctl_off: validate_off(
@@ -1109,23 +1046,25 @@ impl ContextHandle {
                     None
                 };
 
-                context.write(token.token()).sig = state;
-
-                Ok(size_of::<SetSighandlerData>())
+                try_stop_context(&context, token, |c, _| {
+                    c.sig = state;
+                    Ok(size_of::<SetSighandlerData>())
+                })
             }
             ContextHandle::Start => {
-                let cpu_id = {
-                    let mut guard = context.write(token.token());
-                    match guard.status {
-                        ref mut status @ Status::HardBlocked {
-                            reason: HardBlockedReason::NotYetStarted,
-                        } => {
-                            *status = Status::Runnable;
-                            guard.cpu_id
+                let cpu_id = context
+                    .write_unless_running::<false, _>(&mut token.downgrade(), |guard| {
+                        match guard.status {
+                            ref mut status @ Status::HardBlocked {
+                                reason: HardBlockedReason::NotYetStarted,
+                            } => {
+                                *status = Status::Runnable;
+                                Ok(guard.cpu_id)
+                            }
+                            _ => Err(Error::new(EINVAL)),
                         }
-                        _ => return Err(Error::new(EINVAL)),
-                    }
-                };
+                    })
+                    .ok_or(Error::new(EINVAL))??;
 
                 wakeup_context(&context, cpu_id, &mut token.downgrade());
                 Ok(buf.len())
@@ -1228,17 +1167,16 @@ impl ContextHandle {
             Self::SchedAffinity => {
                 let cpuset = unsafe { buf.read_exact::<CpuSet>()? };
 
-                unsafe {
-                    context
-                        .write(token.token())
-                        .sched_affinity
-                        .as_mut_ptr()
-                        .as_mut()
-                        .unwrap()
-                        .override_from(cpuset.raw())
-                };
-
-                Ok(size_of_val(&cpuset))
+                try_stop_context(&context, token, |c, _| {
+                    unsafe {
+                        c.sched_affinity
+                            .as_mut_ptr()
+                            .as_mut()
+                            .unwrap()
+                            .override_from(cpuset.raw());
+                    }
+                    Ok(size_of_val(&cpuset))
+                })
             }
             ContextHandle::Status { privileged } => {
                 let mut args = buf.usizes();
@@ -1253,9 +1191,7 @@ impl ContextHandle {
                     ContextVerb::Unstop | ContextVerb::Stop if !privileged => {
                         Err(Error::new(EPERM))
                     }
-                    ContextVerb::Stop => {
-                        let mut guard = context.write(token.token());
-
+                    ContextVerb::Stop => try_stop_context(&context, token, |guard, _| {
                         match guard.status {
                             Status::Dead { .. } => return Err(Error::new(EOWNERDEAD)),
                             Status::HardBlocked {
@@ -1268,17 +1204,22 @@ impl ContextHandle {
                         };
                         // TODO: wait for context to be switched away from, and/or IPI?
                         Ok(size_of::<usize>())
-                    }
+                    }),
                     ContextVerb::Unstop => {
-                        let mut guard = context.write(token.token());
-
-                        if let Status::HardBlocked {
-                            reason: HardBlockedReason::Stopped,
-                        } = guard.status
+                        if let Some(cpu_id) = context
+                            .write_unless_running::<false, _>(&mut token.downgrade(), |guard| {
+                                if let Status::HardBlocked {
+                                    reason: HardBlockedReason::Stopped,
+                                } = guard.status
+                                {
+                                    guard.status = Status::Runnable;
+                                    Some(guard.cpu_id)
+                                } else {
+                                    None
+                                }
+                            })
+                            .flatten()
                         {
-                            guard.status = Status::Runnable;
-                            let cpu_id = guard.cpu_id;
-                            drop(guard);
                             wakeup_context(&context, cpu_id, &mut token.downgrade());
                         }
                         Ok(size_of::<usize>())
@@ -1313,17 +1254,29 @@ impl ContextHandle {
                             drop(context);
                             crate::syscall::exit_this_context(None, token);
                         } else {
-                            let cpu_id = {
-                                let mut ctxt = context.write(token.token());
-                                //trace!("FORCEKILL NONSELF={} {}, SELF={}", ctxt.debug_id, ctxt.pid, context::current().read().debug_id);
-                                if ctxt.status.is_dead() {
-                                    return Ok(size_of::<usize>());
+                            context.set_request_killed();
+                            match context.write_unless_running::<true, _>(
+                                &mut token.downgrade(),
+                                |ctxt| {
+                                    if ctxt.status.is_dead() {
+                                        return None;
+                                    }
+                                    ctxt.status = context::Status::Runnable;
+                                    Some(ctxt.cpu_id)
+                                },
+                            ) {
+                                Some(Some(cpu_id)) => {
+                                    wakeup_context(&context, cpu_id, &mut token.downgrade());
                                 }
-                                ctxt.status = context::Status::Runnable;
-                                ctxt.being_sigkilled = true;
-                                ctxt.cpu_id
-                            };
-                            wakeup_context(&context, cpu_id, &mut token.downgrade());
+                                Some(None) => {} // already dead
+                                None => {
+                                    crate::ipi::ipi(
+                                        crate::ipi::IpiKind::Switch,
+                                        crate::ipi::IpiTarget::Other,
+                                    );
+                                }
+                            }
+
                             Ok(size_of::<usize>())
                         }
                     }
@@ -1339,22 +1292,29 @@ impl ContextHandle {
                     .unwrap_or(info.debug_name.len())
                     .min(crate::context::context::CONTEXT_NAME_CAPAC);
 
-                let mut guard = context.write(token.token());
                 let debug_name = core::str::from_utf8(&info.debug_name[..len])
                     .map_err(|_| Error::new(EINVAL))?;
-                guard.name.clear();
-                guard.name.push_str(debug_name);
 
-                guard.pid = info.pid as usize;
-                guard.euid = info.euid;
-                guard.egid = info.egid;
-                guard.prio = (info.prio as usize).min(39);
+                let _prof = try_stop_context(&context, token, |guard, _| {
+                    guard.name.clear();
+                    guard.name.push_str(debug_name);
+
+                    guard.pid = info.pid as usize;
+                    guard.euid = info.euid;
+                    guard.egid = info.egid;
+                    guard.prio = (info.prio as usize).min(39);
+
+                    #[cfg(feature = "profiling")]
+                    let res = (guard.debug_id, guard.name);
+                    #[cfg(not(feature = "profiling"))]
+                    let res = ();
+
+                    Ok(res)
+                })?;
 
                 #[cfg(feature = "profiling")]
                 {
-                    let debug_id = guard.debug_id;
-                    let debug_name = guard.name;
-                    drop(guard);
+                    let (debug_id, debug_name) = _prof;
                     crate::profiling::DBG_ID_MAP
                         .write(token.token())
                         .insert(debug_id, debug_name);
@@ -1422,19 +1382,17 @@ impl ContextHandle {
                 }
 
                 let (output, size) = match kind {
-                    RegsKind::Float => {
-                        let context = context.read(token.token());
+                    RegsKind::Float => try_stop_context(&context, token, |context, _| {
                         // NOTE: The kernel will never touch floats
-
-                        (
+                        Ok((
                             Output {
                                 float: context.get_fx_regs(),
                             },
                             size_of::<FloatRegisters>(),
-                        )
-                    }
+                        ))
+                    })?,
                     RegsKind::Int => {
-                        try_stop_context(context, token, |context, _| match context.regs() {
+                        try_stop_context(&context, token, |context, _| match context.regs() {
                             None => {
                                 println!(
                                     "{}:{}: Couldn't read registers from stopped process",
@@ -1452,7 +1410,7 @@ impl ContextHandle {
                     }
                     RegsKind::Env => (
                         Output {
-                            env: read_env_regs(context, token)?,
+                            env: read_env_regs(&context, token)?,
                         },
                         size_of::<EnvRegisters>(),
                     ),
@@ -1514,52 +1472,53 @@ impl ContextHandle {
                 Ok(size_of::<usize>())
             }
             ContextHandle::SchedAffinity => {
-                let mask = syscall::CpuSet::from_raw_mask(
-                    context.read(token.token()).sched_affinity.to_raw(),
-                );
+                let raw_mask =
+                    try_stop_context(&context, token, |c, _| Ok(c.sched_affinity.to_raw()))?;
+                let mask = syscall::CpuSet::from_raw_mask(raw_mask);
 
                 buf.copy_exactly(mask.as_bytes())?;
                 Ok(size_of_val(&mask))
             } // TODO: Replace write() with SYS_SENDFD?
             ContextHandle::Status { .. } => {
-                let status = {
-                    let (status, being_sigkilled) = {
-                        let context = context.read(token.token());
-                        (context.status.clone(), context.being_sigkilled)
-                    };
-                    match status {
-                        Status::Runnable | Status::Dead { excp: None } if being_sigkilled => {
-                            ContextStatus::ForceKilled
-                        }
-                        Status::Dead { excp: None } => ContextStatus::Dead,
-                        Status::Dead { excp: Some(excp) } => {
-                            let (status, payload) =
-                                buf.split_at(size_of::<usize>()).ok_or(Error::new(EINVAL))?;
-                            status.copy_from_slice(
-                                &(ContextStatus::UnhandledExcp as usize).to_ne_bytes(),
-                            )?;
-                            let len = payload.copy_common_bytes_from_slice(&excp)?;
-                            return Ok(size_of::<usize>() + len);
-                        }
-                        Status::Runnable => ContextStatus::Runnable,
-                        Status::Blocked => ContextStatus::Blocked,
-                        Status::HardBlocked {
-                            reason: HardBlockedReason::NotYetStarted,
-                        } => ContextStatus::NotYetStarted,
-                        Status::HardBlocked {
-                            reason: HardBlockedReason::Stopped,
-                        } => ContextStatus::Stopped,
-                        _ => ContextStatus::Other,
-                    }
+                let (status, excp) = if context.is_kill_requested() {
+                    (ContextStatus::ForceKilled, None)
+                } else {
+                    context
+                        .read_unless_running(&mut token.downgrade(), |guard| {
+                            match guard.status.clone() {
+                                Status::Dead { excp: None } => (ContextStatus::Dead, None),
+                                Status::Dead { excp: Some(excp) } => {
+                                    (ContextStatus::UnhandledExcp, Some(excp))
+                                }
+                                Status::Runnable => (ContextStatus::Runnable, None),
+                                Status::Blocked => (ContextStatus::Blocked, None),
+                                Status::HardBlocked {
+                                    reason: HardBlockedReason::NotYetStarted,
+                                } => (ContextStatus::NotYetStarted, None),
+                                Status::HardBlocked {
+                                    reason: HardBlockedReason::Stopped,
+                                } => (ContextStatus::Stopped, None),
+                                _ => (ContextStatus::Other, None),
+                            }
+                        })
+                        .unwrap_or((ContextStatus::Runnable, None))
                 };
+
+                if let Some(excp) = excp {
+                    let (status_buf, payload) =
+                        buf.split_at(size_of::<usize>()).ok_or(Error::new(EINVAL))?;
+                    status_buf.copy_from_slice(&(status as usize).to_ne_bytes())?;
+                    let len = payload.copy_common_bytes_from_slice(&excp)?;
+                    return Ok(size_of::<usize>() + len);
+                }
+
                 buf.copy_common_bytes_from_slice(&(status as usize).to_ne_bytes())
             }
             ContextHandle::Attr => {
                 let mut debug_name = [0; 32];
-                let (euid, egid, pid, name, prio) = {
-                    let c = context.read(token.token());
-                    (c.euid, c.egid, c.pid as u32, c.name, c.prio as u32)
-                };
+                let (euid, egid, pid, name, prio) = try_stop_context(&context, token, |c, _| {
+                    Ok((c.euid, c.egid, c.pid as u32, c.name, c.prio as u32))
+                })?;
                 let min = name.len().min(debug_name.len());
                 debug_name[..min].copy_from_slice(&name.as_bytes()[..min]);
                 buf.copy_common_bytes_from_slice(&ProcSchemeAttrs {
@@ -1571,15 +1530,17 @@ impl ContextHandle {
                 })
             }
             ContextHandle::Sighandler => {
-                let data = match context.read(token.token()).sig {
-                    Some(ref sig) => SetSighandlerData {
-                        excp_handler: sig.excp_handler.map_or(0, NonZeroUsize::get),
-                        user_handler: sig.user_handler.get(),
-                        proc_control_addr: sig.procctl_off.into(),
-                        thread_control_addr: sig.threadctl_off.into(),
-                    },
-                    None => SetSighandlerData::default(),
-                };
+                let data = try_stop_context(&context, token, |c, _| {
+                    Ok(match c.sig {
+                        Some(ref sig) => SetSighandlerData {
+                            excp_handler: sig.excp_handler.map_or(0, NonZeroUsize::get),
+                            user_handler: sig.user_handler.get(),
+                            proc_control_addr: sig.procctl_off.into(),
+                            thread_control_addr: sig.threadctl_off.into(),
+                        },
+                        None => SetSighandlerData::default(),
+                    })
+                })?;
                 buf.copy_common_bytes_from_slice(&data)
             }
 
@@ -1595,7 +1556,6 @@ impl ContextHandle {
         payload: UserSliceRw,
         flags: CallFlags,
         metadata: &[u64],
-        context: &Arc<ContextLock>,
         token: &mut CleanLockToken,
     ) -> Result<usize> {
         match self {
@@ -1650,25 +1610,20 @@ impl ContextHandle {
                         if old == new {
                             return Ok(0);
                         }
-                        let file = {
-                            let mut context = context.read(token.token());
-                            let (context, mut token) = context.token_split();
-                            context.remove_file(new, &mut token)
-                        };
-                        if let Some(file) = file {
+
+                        let files = filetable.upgrade().ok_or(Error::new(EOWNERDEAD))?;
+                        let old_new_file = files.write(token.token()).remove_file(new);
+                        if let Some(file) = old_new_file {
                             file.close(token)?;
                         }
 
-                        let mut context = context.read(token.token());
-                        let (context, mut token) = context.token_split();
+                        let mut files = files.write(token.token());
                         let file = match op {
-                            FileTableVerb::Move => context.remove_file(old, &mut token),
-                            _ => context.get_file(old, &mut token),
+                            FileTableVerb::Move => files.remove_file(old),
+                            _ => files.get_file(old).cloned(),
                         }
                         .ok_or(Error::new(EBADF))?;
-                        context
-                            .insert_file(new, file, &mut token)
-                            .ok_or(Error::new(EMFILE))?;
+                        files.insert_file(new, file).ok_or(Error::new(EMFILE))?;
 
                         Ok(0)
                     }
@@ -1727,18 +1682,19 @@ impl ContextHandle {
                         if fd1 == fd2 {
                             return Ok(0);
                         }
-                        let mut context = context.read(token.token());
-                        let (context, mut token) = context.token_split();
-                        let file1_opt = context.remove_file(fd1, &mut token);
-                        let file2_opt = context.remove_file(fd2, &mut token);
+
+                        let files = filetable.upgrade().ok_or(Error::new(EOWNERDEAD))?;
+                        let mut files = files.write(token.token());
+                        let file1_opt = files.remove_file(fd1);
+                        let file2_opt = files.remove_file(fd2);
                         let (Some(file1), Some(file2)) = (file1_opt, file2_opt) else {
                             return Err(Error::new(EBADF));
                         };
-                        context
-                            .insert_file(fd1, file2, &mut token)
+                        files
+                            .insert_file(fd1, file2)
                             .expect("already removed, must succeed");
-                        context
-                            .insert_file(fd2, file1, &mut token)
+                        files
+                            .insert_file(fd2, file1)
                             .expect("already removed, must succeed");
                         Ok(0)
                     }
@@ -1778,18 +1734,18 @@ impl ContextHandle {
 }
 
 fn write_env_regs(
-    context: Arc<ContextLock>,
+    context: &Arc<ContextLock>,
     regs: EnvRegisters,
     token: &mut CleanLockToken,
 ) -> Result<()> {
-    if context::is_current(&context) {
+    if context::is_current(context) {
         context::current_mut().write_current_env_regs(regs)
     } else {
         try_stop_context(context, token, |context, _| context.write_env_regs(regs))
     }
 }
 
-fn read_env_regs(context: Arc<ContextLock>, token: &mut CleanLockToken) -> Result<EnvRegisters> {
+fn read_env_regs(context: &Arc<ContextLock>, token: &mut CleanLockToken) -> Result<EnvRegisters> {
     if context::is_current(&context) {
         context::current_ref().read_current_env_regs()
     } else {

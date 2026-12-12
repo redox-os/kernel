@@ -23,7 +23,8 @@ use crate::{
             handle_notify_files, AddrSpace, AddrSpaceWrapper, BorrowedFmapSource, Grant,
             GrantFileRef, MmapMode, PageSpan, UnmapVec, DANGLING,
         },
-        unblock_context, wakeup_context, BorrowedHtBuf, ContextLock, PreemptGuardL1, Status,
+        try_stop_context, unblock_context, wakeup_context, BorrowedHtBuf, ContextLock,
+        PreemptGuardL1, Status,
     },
     event,
     memory::{Frame, Page, VirtualAddress, PAGE_SIZE},
@@ -269,7 +270,7 @@ impl UserInner {
                     |callee_responsible: &mut PageSpan, token: &mut LockToken<L1>| {
                         // If SIGKILL was found without waiting for scheme, EINTR directly. In that
                         // case, data loss doesn't matter.
-                        if context::current_ref().being_sigkilled {
+                        if context::current_ref().rwlock().is_kill_requested() {
                             // Callee must deallocate memory, rather than the caller. This is less optimal
                             // for TLB, but we don't really have any other choice. The scheme must be able
                             // to access the borrowed memory until it has responded to the request.
@@ -885,29 +886,23 @@ impl UserInner {
 
                 let context_lock = context.upgrade().ok_or(Error::new(ESRCH))?;
 
-                let mut lock_token = token.token();
-                let mut wake = (false, None);
                 let (frame, _) = AddrSpace::current()?
-                    .acquire_read(lock_token.downgrade())
+                    .acquire_read(token.downgrade())
                     .table
                     .utable
                     .translate(base_addr)
                     .ok_or(Error::new(EFAULT))?;
 
-                {
-                    let mut context = context_lock.write(token.token());
+                try_stop_context(&context_lock, token, |context, _| {
                     if let Status::HardBlocked {
                         reason: HardBlockedReason::AwaitingMmap { .. },
                     } = context.status
                     {
                         context.status = Status::Runnable;
-                        wake = (true, context.cpu_id);
                     }
                     context.fmap_ret = Some(Frame::containing(frame));
-                }
-                if wake.0 {
-                    wakeup_context(&context_lock, wake.1, &mut token.downgrade());
-                }
+                    Ok(())
+                })?;
             }
             ParsedCqe::TriggerFevent { number, flags } => {
                 event::trigger(self.scheme_id, number, flags, token)

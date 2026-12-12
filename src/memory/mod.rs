@@ -20,7 +20,7 @@ use crate::{
     context::{
         self,
         memory::{AccessMode, PfError},
-        ContextLock,
+        ArcContextLockWriteGuard, ContextLock, ContextWriteGuard,
     },
     kernel_executable_offsets::{__usercopy_end, __usercopy_start},
     numa::{self, FreeListMask},
@@ -1426,23 +1426,22 @@ pub fn page_fault_handler(
             match context::memory::try_correcting_page_tables(faulting_page, mode, &mut token) {
                 Ok(()) => return Ok(()),
                 Err(PfError::Oom) => {
-                    let Some(ctx_lock) = find_newest_killable_context(&mut token) else {
+                    let Some(mut ctx_guard) = find_newest_killable_context(&mut token) else {
                         todo!("No more context to kill");
                     };
-                    let mut ctx_guard = ctx_lock.write(token.token());
                     error!(
                         "OUT OF MEMORY! Killing PID {} {:?}",
                         ctx_guard.pid, ctx_guard.name
                     );
-                    if context::is_current(&ctx_lock) {
+                    if ctx_guard.is_current_context() {
                         drop(ctx_guard);
                         crate::syscall::exit_this_context(None, &mut token);
                         unreachable!();
                     } else {
-                        ctx_guard.being_sigkilled = true;
-                        ctx_guard.status = context::Status::Runnable;
-                        drop(ctx_guard);
-                        crate::syscall::exit_context(None, &mut token, ctx_lock);
+                        let res = crate::syscall::prep_exit_context(&mut ctx_guard);
+                        crate::syscall::post_exit_context(&mut ctx_guard, None);
+                        let lock = ctx_guard.into_rwlock();
+                        crate::syscall::exit_context(res, &mut token, lock);
                     }
                 }
                 Err(PfError::Segv | PfError::RecursionLimitExceeded) => break,
@@ -1459,21 +1458,24 @@ pub fn page_fault_handler(
     Err(Segv)
 }
 
-fn find_newest_killable_context(token: &mut CleanLockToken) -> Option<Arc<ContextLock>> {
+fn find_newest_killable_context(token: &mut CleanLockToken) -> Option<ArcContextLockWriteGuard> {
     let mut newest_ctx = None;
     let mut newest_pid = 0;
     {
         let mut contexts_guard = context::contexts(token.downgrade());
-        let (contexts_guard, mut token_lock) = contexts_guard.token_split();
         for ctx_lock in contexts_guard.iter() {
-            let ctx_guard = ctx_lock.read(token_lock.token());
-            if ctx_guard.being_sigkilled || ctx_guard.euid == 0 {
+            if ctx_lock.is_kill_requested() {
+                continue;
+            }
+            let Some(ctx_guard) = (unsafe { ctx_lock.try_write_arc() }) else {
+                continue;
+            };
+            if ctx_guard.euid == 0 {
                 continue;
             }
             if ctx_guard.pid > newest_pid {
                 newest_pid = ctx_guard.pid;
-                drop(ctx_guard);
-                newest_ctx = Some(ctx_lock.0.clone());
+                newest_ctx = Some(ctx_guard);
             }
         }
     }
