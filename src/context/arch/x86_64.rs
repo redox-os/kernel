@@ -19,9 +19,9 @@ pub const KFX_ALIGN: usize = 64;
 
 pub fn new_kfx() -> Result<AlignedBox<[u8], { KFX_ALIGN }>> {
     let mut kfx = AlignedBox::try_zeroed_slice(crate::arch::kfx_size())?;
-    /// FCW - x86 FPU exception mask
+    // FCW - x86 FPU exception mask
     kfx[0..2].copy_from_slice(&0x037F_u16.to_ne_bytes());
-    /// MXCSR - SIMD exception mask
+    // MXCSR - SIMD exception mask
     kfx[24..28].copy_from_slice(&0x1F80_u32.to_ne_bytes());
     Ok(kfx)
 }

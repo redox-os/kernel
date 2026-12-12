@@ -9,8 +9,6 @@ use core::{
     sync::atomic::{AtomicU8, AtomicUsize, Ordering},
 };
 
-use alloc::sync::Arc;
-
 pub use kernel_mapper::KernelMapper;
 use spin::{once::Once, Mutex};
 use syscall::NumaMemoryPolicy;
@@ -20,7 +18,7 @@ use crate::{
     context::{
         self,
         memory::{AccessMode, PfError},
-        ArcContextLockWriteGuard, ContextLock, ContextWriteGuard,
+        ArcContextLockWriteGuard,
     },
     kernel_executable_offsets::{__usercopy_end, __usercopy_start},
     numa::{self, FreeListMask},
@@ -1436,7 +1434,6 @@ pub fn page_fault_handler(
                     if ctx_guard.is_current_context() {
                         drop(ctx_guard);
                         crate::syscall::exit_this_context(None, &mut token);
-                        unreachable!();
                     } else {
                         let res = crate::syscall::prep_exit_context(&mut ctx_guard);
                         crate::syscall::post_exit_context(&mut ctx_guard, None);
@@ -1462,7 +1459,7 @@ fn find_newest_killable_context(token: &mut CleanLockToken) -> Option<ArcContext
     let mut newest_ctx = None;
     let mut newest_pid = 0;
     {
-        let mut contexts_guard = context::contexts(token.downgrade());
+        let contexts_guard = context::contexts(token.downgrade());
         for ctx_lock in contexts_guard.iter() {
             if ctx_lock.is_kill_requested() {
                 continue;

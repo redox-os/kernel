@@ -2,7 +2,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use core::{fmt::Write, num::NonZeroUsize, str};
+use core::{num::NonZeroUsize, str};
 
 use crate::{
     context::{
@@ -10,7 +10,6 @@ use crate::{
         memory::{AddrSpace, Grant, GrantFileRef, PageSpan, Provider},
     },
     memory::{Page, PAGE_SIZE},
-    scheme::SchemeId,
     sync::CleanLockToken,
     syscall::{
         error::Result,

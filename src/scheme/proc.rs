@@ -4,7 +4,7 @@ use crate::{
         context::{HardBlockedReason, LockedFdTbl, SignalState},
         file::InternalFlags,
         memory::{handle_notify_files, AddrSpace, AddrSpaceWrapper, Grant, PageSpan, UnmapVec},
-        try_stop_context, unblock_context, wakeup_context, Context, ContextLock, Status,
+        try_stop_context, unblock_context, wakeup_context, ContextLock, Status,
     },
     memory::{Page, VirtualAddress, PAGE_SIZE},
     numa, ptrace,
@@ -12,7 +12,7 @@ use crate::{
         memory::{MemoryScheme, MemoryType},
         FileHandle, KernelScheme,
     },
-    sync::{CleanLockToken, LockToken, RwLock, L1, L4},
+    sync::{CleanLockToken, RwLock, L1},
     syscall::{
         data::{GrantDesc, Map, SetSighandlerData, Stat},
         error::*,
@@ -21,6 +21,9 @@ use crate::{
         EnvRegisters, FloatRegisters, IntRegisters,
     },
 };
+
+#[cfg(feature = "debugger")]
+use crate::sync::LockToken;
 
 use super::{CallerCtx, KernelSchemes, OpenResult};
 use ::syscall::{ProcSchemeAttrs, SigProcControl, Sigcontrol};
@@ -33,7 +36,7 @@ use alloc::{
 use core::{
     mem::size_of,
     num::NonZeroUsize,
-    ops::{Deref, DerefMut},
+    ops::DerefMut,
     slice, str,
     sync::atomic::{AtomicUsize, Ordering},
 };

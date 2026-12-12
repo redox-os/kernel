@@ -10,10 +10,7 @@ use spin::Lazy;
 use syscall::{SigProcControl, Sigcontrol, UPPER_FDTBL_TAG};
 
 use crate::{
-    arch::{
-        interrupt::InterruptStack,
-        ipi::{IpiKind, IpiTarget},
-    },
+    arch::interrupt::InterruptStack,
     common::aligned_box::AlignedBox,
     context::{
         self, arch,
@@ -190,14 +187,6 @@ pub struct Context {
     pub euid: u32,
     pub egid: u32,
     pub pid: usize,
-
-    // See [`PreemptGuard`]
-    //
-    // When > 0, preemption is disabled.
-    // TODO: This is (and has always been) unnecessary since interrupts are disabled everywhere in
-    // the kernel except kmain. It was added to fix a userspace hang, and should be removed once a
-    // proper fix is found.
-    pub(super) preempt_locks: usize,
 }
 
 #[derive(Debug)]
@@ -258,15 +247,9 @@ impl Context {
 
             #[cfg(feature = "syscall_debug")]
             syscall_debug_info: crate::syscall::debug::SyscallDebugInfo::default(),
-
-            preempt_locks: 0,
         };
         cpu_stats::add_context();
         Ok(this)
-    }
-
-    pub fn is_preemptable(&self) -> bool {
-        self.preempt_locks == 0
     }
 
     /// Block the context, and return true if it was runnable before being blocked.
@@ -696,7 +679,7 @@ impl ContextLock {
 
     pub fn try_read<'a, LP: Lower<L4> + 'a>(
         self: &'a Arc<Self>,
-        mut token: LockToken<'a, LP>,
+        token: LockToken<'a, LP>,
     ) -> Option<ContextReadGuard<'a>> {
         if crate::context::is_current(self) {
             Some(ContextReadGuard::Current(
@@ -712,7 +695,7 @@ impl ContextLock {
 
     pub fn try_write<'a, LP: Lower<L4> + 'a>(
         self: &'a Arc<Self>,
-        mut token: LockToken<'a, LP>,
+        token: LockToken<'a, LP>,
     ) -> Option<ContextWriteGuard<'a>> {
         if crate::context::is_current(self) {
             Some(ContextWriteGuard::Current(
@@ -786,7 +769,7 @@ pub struct BorrowedHtBuf {
     head_and_not_tail: bool,
 }
 impl BorrowedHtBuf {
-    pub fn head_locked(token: LockToken<L3>) -> Result<Self> {
+    pub fn head_locked() -> Result<Self> {
         let frame = &mut context::current_mut().syscall_head;
         match mem::replace(frame, SyscallFrame::Dummy) {
             SyscallFrame::Free(free_frame) => {
@@ -801,7 +784,7 @@ impl BorrowedHtBuf {
             SyscallFrame::Used { .. } | SyscallFrame::Dummy => Err(Error::new(EAGAIN)),
         }
     }
-    pub fn tail_locked(token: LockToken<L3>) -> Result<Self> {
+    pub fn tail_locked() -> Result<Self> {
         let frame = &mut context::current_mut().syscall_tail;
         match mem::replace(frame, SyscallFrame::Dummy) {
             SyscallFrame::Free(free_frame) => {
@@ -858,7 +841,7 @@ impl BorrowedHtBuf {
         // this.inner is already dropped
     }
 
-    fn inner_drop(&mut self, token: &mut CleanLockToken) {
+    fn inner_drop(&mut self, _token: &mut CleanLockToken) {
         let Some(inner) = self.inner.take() else {
             return;
         };
@@ -1208,7 +1191,7 @@ pub fn bulk_insert_fds(
         .map(|res| res.map(FileHandle::from))
         .collect::<Result<_, _>>()?;
 
-    let mut current = context::current_ref();
+    let current = context::current_ref();
     current.bulk_insert_files(files, &handles, &mut token.downgrade())?;
     Ok(handles.len())
 }

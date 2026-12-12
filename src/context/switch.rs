@@ -65,7 +65,6 @@ fn update_runnable(
     cpu_id: LogicalCpuId,
     schedule_time: u128,
     next_is_current_sched: bool,
-    next_is_current_ctxt: bool,
 ) -> UpdateResult {
     // Ignore contexts that are currently scheduled, unless scheduled on the current hardware
     // thread.
@@ -128,37 +127,35 @@ pub fn tick(token: &mut CleanLockToken) {
 /// This function involves unsafe operations such as resetting state and releasing locks.
 pub unsafe extern "C" fn switch_finish_hook() {
     let percpu = PercpuBlock::current();
-    unsafe {
-        match percpu.switch_internals.switch_result.take() {
-            Some(mut switch_result) => {
-                unsafe {
-                    percpu
-                        .switch_internals
-                        .set_current_context(switch_result._next_guard);
-                }
-
-                let prev_lock = Arc::clone(switch_result._prev_guard.rwlock());
-                prev_lock.take_cpu_id();
-                if prev_lock.set_wakeup_pending(false)
-                    && switch_result._prev_guard.unblock_no_ipi()
-                    && switch_result._prev_guard.queue_key.is_none()
-                {
-                    percpu
-                        .switch_internals
-                        .local_wakeup_list
-                        .borrow_mut()
-                        .push(WeakContextRef(Arc::downgrade(&prev_lock)));
-                }
-
-                drop(switch_result._prev_guard);
+    match percpu.switch_internals.switch_result.take() {
+        Some(mut switch_result) => {
+            unsafe {
+                percpu
+                    .switch_internals
+                    .set_current_context(switch_result._next_guard);
             }
-            _ => {
-                // TODO: unreachable_unchecked()?
-                crate::arch::stop::emergency_reset();
+
+            let prev_lock = Arc::clone(switch_result._prev_guard.rwlock());
+            prev_lock.take_cpu_id();
+            if prev_lock.set_wakeup_pending(false)
+                && switch_result._prev_guard.unblock_no_ipi()
+                && switch_result._prev_guard.queue_key.is_none()
+            {
+                percpu
+                    .switch_internals
+                    .local_wakeup_list
+                    .borrow_mut()
+                    .push(WeakContextRef(Arc::downgrade(&prev_lock)));
             }
+
+            drop(switch_result._prev_guard);
         }
-        crate::percpu::switch_arch_hook();
+        _ => {
+            // TODO: unreachable_unchecked()?
+            unsafe { crate::arch::stop::emergency_reset() };
+        }
     }
+    unsafe { crate::percpu::switch_arch_hook() };
 }
 
 /// Drains the cross_cpu_wakeup_list into local_wakeup_list.
@@ -674,13 +671,7 @@ fn select_next_context(
         };
 
         // next_is_current_sched is false by the above check
-        let sw = update_runnable(
-            guard,
-            cpu_id,
-            schedule_time,
-            next_is_current_sched,
-            next_is_current_ctxt,
-        );
+        let sw = update_runnable(guard, cpu_id, schedule_time, next_is_current_sched);
 
         if matches!(sw, UpdateResult::Blocked) {
             if guard.is_active {
@@ -1104,8 +1095,6 @@ fn try_direct_switch_back(
 
     // True by definition, as we pick sched_ctxt specifically to switch back to.
     let next_is_current_sched = true;
-    // False by the above ptr_eq check
-    let next_is_current_context = false;
 
     if next_guard.rwlock().is_stop_requested()
         || !matches!(
@@ -1114,7 +1103,6 @@ fn try_direct_switch_back(
                 percpu.cpu_id,
                 schedule_time,
                 next_is_current_sched,
-                next_is_current_context,
             ),
             UpdateResult::CanSwitch
         )
@@ -1180,9 +1168,6 @@ pub fn direct_switch_to(
         return switch_inner(percpu, schedule_time, token);
     };
 
-    // Always false by the Arc::ptr_eq check above
-    let next_is_current_ctxt = false;
-
     let next_is_current_sched = Arc::ptr_eq(
         percpu
             .switch_internals
@@ -1200,7 +1185,6 @@ pub fn direct_switch_to(
                 percpu.cpu_id,
                 schedule_time,
                 next_is_current_sched,
-                next_is_current_ctxt,
             ),
             UpdateResult::CanSwitch
         )
