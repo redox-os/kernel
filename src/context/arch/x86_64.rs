@@ -385,8 +385,6 @@ pub unsafe fn switch_to(prev: &mut super::Context, next: &mut super::Context) {
             );
         }
 
-        (*pcr).percpu.new_addrsp_tmp.set(next.addr_space.clone());
-
         switch_to_inner(
             &mut prev.arch,
             &mut next.arch,

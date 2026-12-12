@@ -478,8 +478,19 @@ fn schedule(
         NextContextResult::CurrentContext => (cur_context_guard.take().unwrap(), None, true),
         NextContextResult::Other(guard, addr_space) => (guard, addr_space, false),
         NextContextResult::None => {
-            let ctx = cur_context_guard.unwrap_or(prev_context_guard);
-            let guard = maybe_release_guard(percpu, ctx);
+            if let Some(cur_guard) = cur_context_guard {
+                let next_address_space = match prev_context_guard.addr_space() {
+                    Ok(addrsp) => Some(AddrSpaceSwitchReadGuard::read(addrsp, token.token())),
+                    Err(_) => None,
+                };
+                return ScheduleResult::Picked {
+                    prev_sched_context: cur_guard,
+                    next_sched_context: prev_context_guard,
+                    next_address_space,
+                    schedule_time,
+                };
+            }
+            let guard = maybe_release_guard(percpu, prev_context_guard);
 
             unsafe { percpu.switch_internals.set_current_context(guard) };
             return ScheduleResult::AllContextsIdle;
@@ -695,13 +706,12 @@ fn select_next_context(
 
         let candidate = if let Some(guard) = owned_guard {
             let mut best_addr_space = None;
-            if let Some(addr_space) = &guard.addr_space {
-                let mut t = unsafe { CleanLockToken::new() };
-                if let Some(addr) = addr_space.inner.try_read(t.token()) {
-                    best_addr_space = Some(unsafe { AddrSpaceSwitchReadGuard::new(addr) });
-                } else {
+            let mut t = unsafe { CleanLockToken::new() };
+            if let Ok(addrsp) = guard.addr_space() {
+                let Some(guard) = AddrSpaceSwitchReadGuard::try_read(addrsp, t.token()) else {
                     continue;
-                }
+                };
+                best_addr_space = Some(guard);
             }
             NextContextResult::Other(guard, best_addr_space)
         } else {
@@ -902,11 +912,8 @@ fn select_next_context(
                     let mut best_addr_space = None;
                     if let Some(addr_space) = &guard.addr_space {
                         let mut t = unsafe { CleanLockToken::new() };
-                        match addr_space.inner.try_read(t.token()) {
-                            Some(addr) => {
-                                best_addr_space =
-                                    Some(unsafe { AddrSpaceSwitchReadGuard::new(addr) })
-                            }
+                        match AddrSpaceSwitchReadGuard::try_read(addr_space.clone(), t.token()) {
+                            Some(addr) => best_addr_space = Some(addr),
                             None => continue,
                         }
                     }
@@ -1096,6 +1103,9 @@ fn try_direct_switch_back(
     // True by definition, as we pick sched_ctxt specifically to switch back to.
     let next_is_current_sched = true;
 
+    if next_guard.rwlock().set_wakeup_pending(false) {
+        next_guard.unblock_no_ipi();
+    }
     if next_guard.rwlock().is_stop_requested()
         || !matches!(
             update_runnable(
@@ -1112,10 +1122,10 @@ fn try_direct_switch_back(
 
     let addr_space = match next_guard.addr_space() {
         Ok(addrsp) => {
-            let Some(guard) = addrsp.inner.try_read(token.token()) else {
+            let Some(guard) = AddrSpaceSwitchReadGuard::try_read(addrsp, token.token()) else {
                 return false;
             };
-            Some(unsafe { AddrSpaceSwitchReadGuard::new(guard) })
+            Some(guard)
         }
         Err(_) => None,
     };
@@ -1178,6 +1188,9 @@ pub fn direct_switch_to(
         &next_context,
     );
 
+    if next_context_guard.rwlock().set_wakeup_pending(false) {
+        next_context_guard.unblock_no_ipi();
+    }
     if next_context_guard.rwlock().is_stop_requested()
         || !matches!(
             update_runnable(
@@ -1194,13 +1207,13 @@ pub fn direct_switch_to(
     }
 
     let addr_space = match next_context_guard.addr_space() {
-        Ok(addrsp) => {
-            let Some(guard) = addrsp.inner.try_read(token.token()) else {
+        Ok(addrsp) => match AddrSpaceSwitchReadGuard::try_read(addrsp, token.token()) {
+            Some(addr) => Some(addr),
+            None => {
                 drop(next_context_guard);
                 return switch_inner(percpu, schedule_time, token);
-            };
-            Some(unsafe { AddrSpaceSwitchReadGuard::new(guard) })
-        }
+            }
+        },
         Err(_) => None,
     };
 

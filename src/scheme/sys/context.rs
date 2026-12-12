@@ -31,7 +31,7 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
             let Some(context) = context_ref.try_read(token.token()) else {
                 continue;
             };
-            let addr_space = context.addr_space().cloned();
+            let addr_space = context.addr_space();
 
             let affinity = context.sched_affinity.to_string();
             // TODO: sched?

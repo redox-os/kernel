@@ -167,18 +167,17 @@ impl ProcScheme {
         Ok(Some(match path {
             "addrspace" => (
                 ContextHandle::AddrSpace {
-                    addrspace: Arc::clone(
-                        context
-                            .read(token.token())
-                            .addr_space()
-                            .map_err(|_| Error::new(ENOENT))?,
-                    ),
+                    addrspace: try_stop_context(context, token, |ctx, _| {
+                        ctx.addr_space().map_err(|_| Error::new(ENOENT))
+                    })?,
                 },
                 true,
             ),
             "filetable" | "filetable-binary" => (
                 ContextHandle::Filetable {
-                    filetable: Arc::downgrade(&context.read(token.token()).files),
+                    filetable: try_stop_context(context, token, |ctx, _| {
+                        Ok(Arc::downgrade(&ctx.files))
+                    })?,
                     binary_format: matches!(path, "filetable-binary"),
                     data: Box::new([]),
                 },
@@ -193,12 +192,9 @@ impl ProcScheme {
             "start" => (ContextHandle::Start, false),
             "open_via_dup" => (ContextHandle::OpenViaDup, false),
             "mmap-min-addr" => (
-                ContextHandle::MmapMinAddr(Arc::clone(
-                    context
-                        .read(token.token())
-                        .addr_space()
-                        .map_err(|_| Error::new(ENOENT))?,
-                )),
+                ContextHandle::MmapMinAddr(try_stop_context(context, token, |ctx, _| {
+                    ctx.addr_space().map_err(|_| Error::new(ENOENT))
+                })?),
                 false,
             ),
             "sched-affinity" => (ContextHandle::SchedAffinity, true),
@@ -392,8 +388,8 @@ impl KernelScheme for ProcScheme {
                         arg1,
                     },
             } => {
-                let old_ctx = try_stop_context(&context, token, |context, token| {
-                    let regs = context.regs_mut().ok_or(Error::new(EBADFD))?;
+                let old_ctx = try_stop_context(&context, token, |ctx, token| {
+                    let regs = ctx.regs_mut().ok_or(Error::new(EBADFD))?;
                     regs.set_instr_pointer(new_ip);
                     regs.set_stack_pointer(new_sp);
                     #[cfg(any(
@@ -403,7 +399,7 @@ impl KernelScheme for ProcScheme {
                     ))]
                     regs.set_arg1(arg1);
 
-                    Ok(context.set_addr_space(Some((new, token))))
+                    Ok(ctx.set_addr_space(Some((new, token))))
                 })?;
                 if let Some(old_ctx) = old_ctx
                     && let Some(addrspace) = Arc::into_inner(old_ctx)
@@ -1021,8 +1017,7 @@ impl ContextHandle {
                         }
                     };
 
-                    let addrsp =
-                        try_stop_context(&context, token, |c, _| Ok(Arc::clone(c.addr_space()?)))?;
+                    let addrsp = try_stop_context(&context, token, |c, _| c.addr_space())?;
 
                     Some(SignalState {
                         threadctl_off: validate_off(
