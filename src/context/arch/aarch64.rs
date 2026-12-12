@@ -283,10 +283,6 @@ pub unsafe fn switch_to(prev: &mut super::Context, next: &mut super::Context) {
             fp_load(&mut *(next.kfx.as_mut_ptr() as *mut FloatRegisters));
         }
 
-        PercpuBlock::current()
-            .new_addrsp_tmp
-            .set(next.addr_space.clone());
-
         switch_to_inner(&mut prev.arch, &mut next.arch)
     }
 }

@@ -2,7 +2,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use core::{fmt::Write, num::NonZeroUsize, str};
+use core::{num::NonZeroUsize, str};
 
 use crate::{
     context::{
@@ -10,7 +10,6 @@ use crate::{
         memory::{AddrSpace, Grant, GrantFileRef, PageSpan, Provider},
     },
     memory::{Page, PAGE_SIZE},
-    scheme::SchemeId,
     sync::CleanLockToken,
     syscall::{
         error::Result,
@@ -43,9 +42,11 @@ fn inner_maps(fpath_user: UserSliceRw, token: &mut CleanLockToken) -> Result<Vec
         let (contexts, mut token) = contexts.token_split();
 
         for context_ref in contexts.iter() {
-            let context = context_ref.read(token.token());
+            let Some(context) = context_ref.try_read(token.token()) else {
+                continue;
+            };
             let pid: usize = context.pid.into();
-            let addr_space = context.addr_space().cloned();
+            let addr_space = context.addr_space();
             drop(context);
 
             if !seen_pids.insert(pid) {

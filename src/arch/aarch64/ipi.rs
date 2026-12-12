@@ -9,6 +9,7 @@ use crate::{
 pub enum IpiKind {
     Wakeup = 0,
     Tlb = 1,
+    Switch = 2,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -58,18 +59,23 @@ pub(crate) fn handle(hwirq: u32, raw_iar: u32) -> bool {
             // this CPU can remain blocked indefinitely.
             let mut token = unsafe { CleanLockToken::new() };
             drain_ipi_context_wakeups(&mut token);
+            crate::arch::device::irqchip::end_root(raw_iar);
             true
         }
         x if x == IpiKind::Tlb as u32 => {
             unsafe { core::arch::asm!("dmb ish", options(nostack, preserves_flags)) };
             PercpuBlock::current().maybe_handle_tlb_shootdown();
+            crate::arch::device::irqchip::end_root(raw_iar);
+            true
+        }
+        x if x == IpiKind::Switch as u32 => {
+            // TODO: this will switch, so end_root here is correct?
+            crate::arch::device::irqchip::end_root(raw_iar);
+            let mut token = unsafe { CleanLockToken::new() };
+            let _ = crate::context::switch(&mut token);
             true
         }
         _ => false,
     };
-
-    if handled {
-        crate::arch::device::irqchip::end_root(raw_iar);
-    }
     handled
 }

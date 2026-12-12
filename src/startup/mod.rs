@@ -180,21 +180,17 @@ pub(crate) fn kmain(bootstrap: Bootstrap, kmain_kstack: Kstack) -> ! {
     profiling::ready_for_profiling();
 
     let owner = None; // kmain not owned by any fd
-    match context::spawn(true, owner, userspace_init, &mut token) {
+    match context::spawn(true, owner, userspace_init, &mut token, |context| {
+        context.status = Status::Runnable;
+        context.name.clear();
+        context.name.push_str("[bootstrap]");
+
+        // TODO: Remove these from kernel
+        context.euid = 0;
+        context.egid = 0;
+    }) {
         Ok(context_lock) => {
-            let mut context = context_lock.write(token.token());
-            context.status = Status::Runnable;
-            context.name.clear();
-            context.name.push_str("[bootstrap]");
-
-            // TODO: Remove these from kernel
-            context.euid = 0;
-            context.egid = 0;
-
-            let cpu_id = context.cpu_id;
-            drop(context);
-
-            wakeup_context(&context_lock, cpu_id, &mut token.downgrade());
+            wakeup_context(&context_lock, None, &mut token.downgrade());
         }
         Err(err) => {
             panic!("failed to spawn userspace_init: {:?}", err);

@@ -12,7 +12,9 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
             let mut contexts = contexts(token.downgrade());
             let (contexts, mut token) = contexts.token_split();
             for context_lock in contexts.iter() {
-                let context = context_lock.read(token.token());
+                let Some(context) = context_lock.try_read(token.token()) else {
+                    continue;
+                };
                 rows.push((context.pid, context.name, context.status_reason));
             }
         }

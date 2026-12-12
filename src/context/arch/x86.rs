@@ -237,9 +237,6 @@ pub unsafe fn switch_to(prev: &mut super::Context, next: &mut super::Context) {
             prev.arch.gsbase = gdt[GDT_USER_GS].offset() as usize;
             gdt[GDT_USER_GS].set_offset(next.arch.gsbase as u32);
         }
-        PercpuBlock::current()
-            .new_addrsp_tmp
-            .set(next.addr_space.clone());
 
         core::arch::asm!(
             "call {inner}",
