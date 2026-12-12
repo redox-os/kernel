@@ -137,12 +137,12 @@ pub fn futex(
                     // Drop and block this context
                     drop(addr_space_guard);
 
-                    context.wake = timeout_opt.map(|time| time.to_nanos());
                     if let Some((tctl, pctl, _)) = context.sigcontrol()
                         && tctl.currently_pending_unblocked(pctl) != 0
                     {
                         return Err(Error::new(EINTR));
                     }
+                    context.wake = timeout_opt.map(|time| time.to_nanos());
                     context.block("futex");
                     // Do not return early until rollback handled
                     Arc::downgrade(context.rwlock())
@@ -211,14 +211,14 @@ pub fn futex(
                     // The value or physical address is changed before switching, rollback
                     // TODO: Changing physical address should still be allowed, but our futex can't handle remap
                     if let Entry::Occupied(futexes_entry) = futexes.entry(target_physaddr) {
-                        if let Some(futex) = remove_futex_entry(futexes_entry) {
-                            drop(futexes);
-                            if let Some(ctx) = futex.context_lock.upgrade() {
-                                unblock_context(&ctx, &mut token.token().downgrade());
-                            }
-                        }
+                        let _ = remove_futex_entry(futexes_entry);
                     }
-
+                    drop(futexes);
+                    {
+                        let mut ctx = context::current_mut();
+                        ctx.wake = None;
+                        ctx.unblock_no_ipi();
+                    }
                     return Err(Error::new(EAGAIN));
                 }
             }

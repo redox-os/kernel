@@ -360,8 +360,11 @@ impl Context {
         )
     }
 
-    pub fn addr_space(&self) -> Result<&Arc<AddrSpaceWrapper>> {
-        self.addr_space.as_ref().ok_or(Error::new(ESRCH))
+    pub fn addr_space(&self) -> Result<Arc<AddrSpaceWrapper>> {
+        match self.addr_space.as_ref() {
+            Some(addr) => Ok(addr.clone()),
+            None => Err(Error::new(ESRCH)),
+        }
     }
     pub fn set_addr_space(
         &mut self,
@@ -638,40 +641,6 @@ impl ContextLock {
                 i -= 1;
                 if i == 0 {
                     panic!("Deadlock at read_unless_running may have triggered");
-                }
-            }
-        }
-    }
-
-    pub fn read<'a, LP: Lower<L4> + 'a>(
-        self: &'a Arc<Self>,
-        mut token: LockToken<'a, LP>,
-    ) -> ContextReadGuard<'a> {
-        if crate::context::is_current(self) {
-            return ContextReadGuard::Current(
-                crate::context::current_ref(),
-                LockToken::downgraded(token),
-            );
-        }
-
-        let my_percpu = crate::percpu::PercpuBlock::current();
-        #[cfg(feature = "busy_panic")]
-        let mut i = crate::sync::ordered::DEADLOCK_SPIN_CAP;
-
-        loop {
-            match self.inner.try_read_err(token) {
-                Ok(guard) => return ContextReadGuard::Locked(guard),
-                Err(t) => token = t,
-            }
-
-            my_percpu.maybe_handle_tlb_shootdown();
-            core::hint::spin_loop();
-
-            #[cfg(feature = "busy_panic")]
-            {
-                i -= 1;
-                if i == 0 {
-                    panic!("Deadlock at write_context may have triggered");
                 }
             }
         }

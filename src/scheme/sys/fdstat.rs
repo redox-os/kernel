@@ -38,7 +38,7 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
 
     let mut contexts = contexts(token.token());
     let (contexts, mut token) = contexts.token_split();
-    'contexts: for context in contexts.iter() {
+    for context in contexts.iter() {
         let Some(mut context_guard) = context.try_read(token.token()) else {
             continue;
         };
@@ -47,8 +47,8 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
         let (files, mut token) = files_guard.token_split();
         writeln!(report, "'{}' {{", context.name).unwrap();
 
-        let Some(a) = context.addr_space.clone() else {
-            continue 'contexts;
+        let Ok(a) = context.addr_space() else {
+            continue;
         };
 
         files.for_each(|file_opt| {

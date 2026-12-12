@@ -400,13 +400,11 @@ impl UserInner {
         token: &mut CleanLockToken,
     ) -> Result<CaptureGuard<false, false>> {
         let dst_addr_space = {
-            Arc::clone(
-                self.context
-                    .upgrade()
-                    .ok_or(Error::new(ENODEV))?
-                    .read(token.token())
-                    .addr_space()?,
-            )
+            try_stop_context(
+                &self.context.upgrade().ok_or(Error::new(ENODEV))?,
+                token,
+                |c, _| c.addr_space(),
+            )?
         };
 
         let mut tail = BorrowedHtBuf::tail_locked()?;
@@ -505,7 +503,7 @@ impl UserInner {
                         // Will bail below this code
                         Arc::clone(&cur_space_lock)
                     } else {
-                        Arc::clone(ctx.read(token.token()).addr_space()?)
+                        try_stop_context(&ctx, token, |c, _| c.addr_space())?
                     }
                 }
                 None => return Err(Error::new(ESRCH)),
@@ -1027,13 +1025,11 @@ impl UserInner {
         }
 
         let src_address_space = {
-            Arc::clone(
-                self.context
-                    .upgrade()
-                    .ok_or(Error::new(ENODEV))?
-                    .read(token.token())
-                    .addr_space()?,
-            )
+            try_stop_context(
+                &self.context.upgrade().ok_or(Error::new(ENODEV))?,
+                token,
+                |c, _| c.addr_space(),
+            )?
         };
         if Arc::ptr_eq(&src_address_space, &dst_addr_space) {
             return Err(Error::new(EBUSY));

@@ -27,7 +27,7 @@ use crate::{
     percpu::PercpuBlock,
     scheme::KernelSchemes,
     sync::{
-        CleanLockToken, LockToken, RwLock, RwLockReadGuard, RwLockUpgradableGuard,
+        CleanLockToken, LockToken, Lower, RwLock, RwLockReadGuard, RwLockUpgradableGuard,
         RwLockWriteGuard, L4, L5,
     },
 };
@@ -860,26 +860,43 @@ impl AddrSpace {
 
 pub struct AddrSpaceSwitchReadGuard {
     pub lock: RwLockReadGuard<'static, L5, AddrSpace>,
+    pub arc: Arc<AddrSpaceWrapper>,
 }
 
 impl AddrSpaceSwitchReadGuard {
-    /// # Safety
-    ///
-    /// Erases the lifetime so unsafe for obvious reasons.
-    pub unsafe fn new(guard: RwLockReadGuard<'_, L5, AddrSpace>) -> Self {
-        Self {
-            // extend lifetime
+    pub fn try_read<'a, LP: Lower<L5> + 'a>(
+        arc: Arc<AddrSpaceWrapper>,
+        mut token: LockToken<'a, LP>,
+    ) -> Option<Self> {
+        let inner: *const _ = &arc.inner;
+        let guard = unsafe { (*inner).try_read(token)? };
+        Some(Self {
+            // SAFETY: we erase the lifetime of the guard, but keep it alive as long as we hold the arc.
             lock: unsafe {
-                core::mem::transmute::<RwLockReadGuard<'_, _, _>, RwLockReadGuard<'_, _, _>>(guard)
+                core::mem::transmute::<
+                    RwLockReadGuard<'_, L5, AddrSpace>,
+                    RwLockReadGuard<'static, L5, AddrSpace>,
+                >(guard)
             },
-        }
+            arc,
+        })
     }
-}
-impl Deref for AddrSpaceSwitchReadGuard {
-    type Target = RwLockReadGuard<'static, L5, AddrSpace>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.lock
+    pub fn read<'a, LP: Lower<L5> + 'a>(
+        arc: Arc<AddrSpaceWrapper>,
+        token: LockToken<'a, LP>,
+    ) -> Self {
+        let inner: *const _ = &arc.inner;
+        let guard = unsafe { (*inner).read(token) };
+        Self {
+            // SAFETY: we erase the lifetime of the guard, but keep it alive as long as we hold the arc.
+            lock: unsafe {
+                core::mem::transmute::<
+                    RwLockReadGuard<'_, L5, AddrSpace>,
+                    RwLockReadGuard<'static, L5, AddrSpace>,
+                >(guard)
+            },
+            arc,
+        }
     }
 }
 

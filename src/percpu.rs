@@ -36,7 +36,6 @@ pub struct PercpuBlock {
     pub switch_internals: ContextSwitchPercpu,
 
     pub current_addrsp: RefCell<Option<Arc<AddrSpaceWrapper>>>,
-    pub new_addrsp_tmp: Cell<Option<Arc<AddrSpaceWrapper>>>,
     pub new_addrsp_guard: Cell<Option<AddrSpaceSwitchReadGuard>>,
     pub wants_tlb_shootdown: AtomicBool,
 
@@ -170,8 +169,11 @@ pub unsafe fn switch_arch_hook() {
         let percpu = PercpuBlock::current();
 
         let cur_addrsp = percpu.current_addrsp.borrow();
-        let next_addrsp = percpu.new_addrsp_tmp.take();
-        let next_addrsp_guard = percpu.new_addrsp_guard.take();
+        let (next_addrsp_guard, next_addrsp) = percpu
+            .new_addrsp_guard
+            .take()
+            .map(|s| (Some(s.lock), Some(s.arc)))
+            .unwrap_or((None, None));
 
         let retain_pgtbl = match (&*cur_addrsp, &next_addrsp) {
             (Some(p), Some(n)) => Arc::ptr_eq(p, n),
@@ -224,7 +226,6 @@ impl PercpuBlock {
             cpu_id,
             switch_internals: ContextSwitchPercpu::default(),
             current_addrsp: RefCell::new(None),
-            new_addrsp_tmp: Cell::new(None),
             new_addrsp_guard: Cell::new(None),
             wants_tlb_shootdown: AtomicBool::new(false),
             ptrace_flags: Cell::new(PtraceFlags::empty()),

@@ -206,6 +206,20 @@ pub fn try_stop_context<T>(
     if is_current(context_ref) {
         return callback(&mut current_mut(), token.downgrade());
     }
+
+    // Try before stopping
+    for _ in 0..16 {
+        if let Some(mut guard) = context_ref.try_write(token.token()) {
+            let (context, token) = guard.token_split();
+            return callback(context, token);
+        }
+        if context_ref.cpu_id().is_some() {
+            break;
+        }
+        crate::percpu::PercpuBlock::current().maybe_handle_tlb_shootdown();
+        core::hint::spin_loop();
+    }
+
     // Stop process
     context_ref.inc_stop_request();
 

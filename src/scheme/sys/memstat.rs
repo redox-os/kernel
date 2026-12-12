@@ -46,7 +46,7 @@ fn inner_maps(fpath_user: UserSliceRw, token: &mut CleanLockToken) -> Result<Vec
                 continue;
             };
             let pid: usize = context.pid.into();
-            let addr_space = context.addr_space().cloned();
+            let addr_space = context.addr_space();
             drop(context);
 
             if !seen_pids.insert(pid) {
