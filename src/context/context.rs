@@ -366,6 +366,12 @@ impl Context {
             None => Err(Error::new(ESRCH)),
         }
     }
+    pub fn addr_space_ref(&self) -> Result<&Arc<AddrSpaceWrapper>> {
+        match self.addr_space.as_ref() {
+            Some(addr) => Ok(addr),
+            None => Err(Error::new(ESRCH)),
+        }
+    }
     pub fn set_addr_space(
         &mut self,
         addr_space: Option<(Arc<AddrSpaceWrapper>, LockToken<L4>)>,
@@ -803,14 +809,10 @@ impl BorrowedHtBuf {
         Ok(unsafe { &mut *self.buf_mut().as_mut_ptr().cast() })
     }
     */
+}
 
-    pub fn into_drop(self, token: &mut CleanLockToken) {
-        let mut this = ManuallyDrop::new(self);
-        this.inner_drop(token);
-        // this.inner is already dropped
-    }
-
-    fn inner_drop(&mut self, _token: &mut CleanLockToken) {
+impl Drop for BorrowedHtBuf {
+    fn drop(&mut self) {
         let Some(inner) = self.inner.take() else {
             return;
         };
@@ -821,17 +823,6 @@ impl BorrowedHtBuf {
             } else {
                 &mut context.syscall_tail
             }) = SyscallFrame::Free(inner);
-        }
-    }
-}
-
-impl Drop for BorrowedHtBuf {
-    fn drop(&mut self) {
-        let mut token = unsafe { CleanLockToken::new() };
-        self.inner_drop(&mut token);
-        #[cfg(feature = "drop_panic")]
-        {
-            panic!("BorrowedHtBuf dropped");
         }
     }
 }
