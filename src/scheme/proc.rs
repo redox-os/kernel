@@ -1482,22 +1482,20 @@ impl ContextHandle {
                     (ContextStatus::ForceKilled, None)
                 } else {
                     context
-                        .read_unless_running(&mut token.downgrade(), |guard| {
-                            match guard.status.clone() {
-                                Status::Dead { excp: None } => (ContextStatus::Dead, None),
-                                Status::Dead { excp: Some(excp) } => {
-                                    (ContextStatus::UnhandledExcp, Some(excp))
-                                }
-                                Status::Runnable => (ContextStatus::Runnable, None),
-                                Status::Blocked => (ContextStatus::Blocked, None),
-                                Status::HardBlocked {
-                                    reason: HardBlockedReason::NotYetStarted,
-                                } => (ContextStatus::NotYetStarted, None),
-                                Status::HardBlocked {
-                                    reason: HardBlockedReason::Stopped,
-                                } => (ContextStatus::Stopped, None),
-                                _ => (ContextStatus::Other, None),
+                        .read_unless_running(&mut token.downgrade(), |guard| match guard.status {
+                            Status::Dead { excp: None } => (ContextStatus::Dead, None),
+                            Status::Dead { excp: Some(excp) } => {
+                                (ContextStatus::UnhandledExcp, Some(excp))
                             }
+                            Status::Runnable => (ContextStatus::Runnable, None),
+                            Status::Blocked => (ContextStatus::Blocked, None),
+                            Status::HardBlocked {
+                                reason: HardBlockedReason::NotYetStarted,
+                            } => (ContextStatus::NotYetStarted, None),
+                            Status::HardBlocked {
+                                reason: HardBlockedReason::Stopped,
+                            } => (ContextStatus::Stopped, None),
+                            _ => (ContextStatus::Other, None),
                         })
                         .unwrap_or((ContextStatus::Runnable, None))
                 };

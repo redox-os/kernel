@@ -1343,9 +1343,7 @@ impl UserScheme {
         allow_direct_switch: bool,
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        let inner = self.inner.clone();
-
-        let mut address = inner.capture_user(slice, token)?;
+        let mut address = self.inner.capture_user(slice, token)?;
         let ctx = { context::current_ref().caller_ctx() };
 
         let mut sqe_flags = SqeFlags::empty();
@@ -1360,7 +1358,7 @@ impl UserScheme {
         let mut sqe = Sqe {
             opcode: opcode as u8,
             sqe_flags,
-            tag: inner.next_id(token)?,
+            tag: self.inner.next_id(token)?,
             caller: ctx.pid as u64,
             args: {
                 let mut args = [fds[0] as u64, address.base() as u64, address.len() as u64].args();
@@ -1380,7 +1378,10 @@ impl UserScheme {
             dst[..len].copy_from_slice(&metadata[..len]);
         }
 
-        match inner.call_inner(Vec::new(), sqe, address.span(), token, allow_direct_switch) {
+        match self
+            .inner
+            .call_inner(Vec::new(), sqe, address.span(), token, allow_direct_switch)
+        {
             Ok(Response::Regular(res, _, notify_on_detach)) => {
                 address.release(token)?;
                 on_response(notify_on_detach, token);
@@ -1639,9 +1640,8 @@ impl KernelScheme for UserScheme {
         ctx: CallerCtx,
         token: &mut CleanLockToken,
     ) -> Result<OpenResult> {
-        let inner = self.inner.clone();
-        let mut address = inner.capture_user(buf, token)?;
-        let result = inner.call(
+        let mut address = self.inner.capture_user(buf, token)?;
+        let result = self.inner.call(
             ctx,
             Vec::new(),
             Opcode::Dup,
@@ -1814,10 +1814,8 @@ impl KernelScheme for UserScheme {
         flags: MunmapFlags,
         token: &mut CleanLockToken,
     ) -> Result<()> {
-        let inner = self.inner.clone();
-
         let ctx = { context::current_ref().caller_ctx() };
-        let res = inner.call(
+        let res = self.inner.call(
             ctx,
             Vec::new(),
             Opcode::Munmap,
@@ -1914,8 +1912,6 @@ impl KernelScheme for UserScheme {
         metadata: &[u64],
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        let inner = self.inner.clone();
-
         let mut sendfd_flags = SendFdFlags::empty();
         if flags.contains(CallFlags::FD_EXCLUSIVE) {
             sendfd_flags |= SendFdFlags::EXCLUSIVE;
@@ -1923,7 +1919,7 @@ impl KernelScheme for UserScheme {
 
         let ctx = { context::current_ref().caller_ctx() };
         let len = descs.len();
-        inner
+        self.inner
             .call(
                 ctx,
                 descs,
@@ -1948,7 +1944,6 @@ impl KernelScheme for UserScheme {
         metadata: &[u64],
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        let inner = self.inner.clone();
         if !payload.len().is_multiple_of(size_of::<usize>()) {
             return Err(Error::new(EINVAL));
         }
@@ -1959,7 +1954,7 @@ impl KernelScheme for UserScheme {
         }
         let ctx = { context::current_ref().caller_ctx() };
         let len = payload.len() / size_of::<usize>();
-        let res = inner.call(
+        let res = self.inner.call(
             ctx,
             Vec::new(),
             Opcode::Recvfd,
