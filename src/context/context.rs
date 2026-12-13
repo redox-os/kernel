@@ -1,7 +1,7 @@
 use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
 use arrayvec::ArrayString;
 use core::{
-    mem::{self, size_of, ManuallyDrop},
+    mem::size_of,
     num::NonZeroUsize,
     ops::{Deref, DerefMut},
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
@@ -15,6 +15,7 @@ use crate::{
     context::{
         self, arch,
         file::{FileDescriptor, LockedFileDescription},
+        memory::AddrSpaceSwitchReadGuard,
         ContextReadGuard, ContextWriteGuard,
     },
     cpu_set::{LogicalCpuId, LogicalCpuSet},
@@ -359,66 +360,38 @@ impl Context {
                 .current_context_ptr(),
         )
     }
-
+    #[inline]
     pub fn addr_space(&self) -> Result<Arc<AddrSpaceWrapper>> {
         match self.addr_space.as_ref() {
             Some(addr) => Ok(addr.clone()),
             None => Err(Error::new(ESRCH)),
         }
     }
+    #[inline]
     pub fn addr_space_ref(&self) -> Result<&Arc<AddrSpaceWrapper>> {
-        match self.addr_space.as_ref() {
-            Some(addr) => Ok(addr),
-            None => Err(Error::new(ESRCH)),
-        }
+        self.addr_space.as_ref().ok_or(Error::new(ESRCH))
     }
     pub fn set_addr_space(
         &mut self,
         addr_space: Option<(Arc<AddrSpaceWrapper>, LockToken<L4>)>,
     ) -> Option<Arc<AddrSpaceWrapper>> {
-        if let (Some(old), Some((new, _))) = (&self.addr_space, &addr_space)
-            && Arc::ptr_eq(old, new)
-        {
+        if AddrSpaceWrapper::is_eq(
+            self.addr_space.as_ref(),
+            addr_space.as_ref().map(|(new, _)| new),
+        ) {
             return addr_space.map(|(addr, _)| addr);
-        };
+        }
 
         let addr_space = if self.is_current_context() {
-            // TODO: Share more code with context::arch::switch_to.
             let this_percpu = PercpuBlock::current();
+            let new_guard =
+                addr_space.map(|(new, token)| AddrSpaceSwitchReadGuard::read(new, token));
 
-            if let Some(ref prev_addrsp) = self.addr_space {
-                assert!(Arc::ptr_eq(
-                    this_percpu.current_addrsp.borrow().as_ref().unwrap(),
-                    prev_addrsp
-                ));
-
-                // See [`crate::percpu::switch_arch_hook`].
-                prev_addrsp.used_by.atomic_clear(this_percpu.cpu_id);
-
-                core::sync::atomic::fence(Ordering::SeqCst);
-                this_percpu.maybe_handle_tlb_shootdown();
+            unsafe {
+                this_percpu.switch_addr_space(self.addr_space.as_ref(), new_guard.as_ref());
             }
 
-            let _old_addrsp = mem::replace(
-                &mut *this_percpu.current_addrsp.borrow_mut(),
-                addr_space.as_ref().map(|(addr, _)| addr.clone()),
-            );
-
-            match addr_space {
-                Some((new, token)) => {
-                    new.used_by.atomic_set(this_percpu.cpu_id);
-                    let new_addrsp = new.acquire_read(token);
-                    unsafe {
-                        new_addrsp.table.utable.make_current();
-                    }
-                    drop(new_addrsp);
-                    Some(new)
-                }
-                _ => unsafe {
-                    crate::memory::RmmA::set_table(rmm::TableKind::User, empty_cr3());
-                    None
-                },
-            }
+            new_guard.map(|g| g.into_rwlock())
         } else {
             // it is impossible to reach this code while being running
             addr_space.map(|(addr, _)| addr)
@@ -494,17 +467,24 @@ pub struct ContextLock {
     wakeup_pending: AtomicBool,
     kill_request: AtomicBool,
     stop_requests: AtomicU32,
+    is_kernel: bool,
 }
 
 impl ContextLock {
-    pub fn new(context: Context) -> Self {
+    pub fn new(context: Context, is_kernel: bool) -> Self {
         Self {
             inner: RwLock::new(context),
             running_cpu: AtomicU32::new(LogicalCpuId::NONE.into()),
             wakeup_pending: AtomicBool::new(false),
             kill_request: AtomicBool::new(false),
             stop_requests: AtomicU32::new(0),
+            is_kernel,
         }
+    }
+
+    /// Check if this is an idle context that should never be suspended or accessed into.
+    pub fn is_kernel(&self) -> bool {
+        self.is_kernel
     }
 
     /// Which CPU this context is currently running, or [`None`].
@@ -514,11 +494,23 @@ impl ContextLock {
         (cpu != LogicalCpuId::NONE.into()).then(|| cpu.into())
     }
 
+    pub fn is_current(&self) -> bool {
+        core::ptr::eq(
+            self.inner.as_mut_ptr().cast_const(),
+            PercpuBlock::current()
+                .switch_internals
+                .current_context_ptr(),
+        )
+    }
+
     pub fn is_stop_requested(&self) -> bool {
         (self.stop_requests.load(Ordering::Acquire)) > 0
     }
 
     pub fn inc_stop_request(&self) -> u32 {
+        if self.is_kernel {
+            panic!("trying to stop idle context");
+        }
         self.stop_requests.fetch_add(1, Ordering::AcqRel)
     }
 
@@ -531,6 +523,9 @@ impl ContextLock {
     }
 
     pub fn set_request_killed(&self) {
+        if self.is_kernel {
+            panic!("trying to kill idle context");
+        }
         self.kill_request.store(true, Ordering::Release)
     }
 
@@ -656,7 +651,7 @@ impl ContextLock {
         self: &'a Arc<Self>,
         token: LockToken<'a, LP>,
     ) -> Option<ContextReadGuard<'a>> {
-        if crate::context::is_current(self) {
+        if self.is_current() {
             Some(ContextReadGuard::Current(
                 crate::context::current_ref(),
                 LockToken::downgraded(token),
@@ -672,7 +667,7 @@ impl ContextLock {
         self: &'a Arc<Self>,
         token: LockToken<'a, LP>,
     ) -> Option<ContextWriteGuard<'a>> {
-        if crate::context::is_current(self) {
+        if self.is_current() {
             Some(ContextWriteGuard::Current(
                 crate::context::current_mut(),
                 LockToken::downgraded(token),
@@ -719,6 +714,12 @@ impl ArcContextLockWriteGuard {
         }
         self.guard.block(reason)
     }
+
+    /// Check if any signal is currently pending.
+    pub fn is_interrupted(&self) -> bool {
+        self.sigcontrol()
+            .is_some_and(|(control, pctl, _)| control.currently_pending_unblocked(pctl) != 0)
+    }
 }
 
 impl Deref for ArcContextLockWriteGuard {
@@ -746,7 +747,7 @@ pub struct BorrowedHtBuf {
 impl BorrowedHtBuf {
     pub fn head_locked() -> Result<Self> {
         let frame = &mut context::current_mut().syscall_head;
-        match mem::replace(frame, SyscallFrame::Dummy) {
+        match core::mem::replace(frame, SyscallFrame::Dummy) {
             SyscallFrame::Free(free_frame) => {
                 *frame = SyscallFrame::Used {
                     _frame: free_frame.get(),
@@ -761,7 +762,7 @@ impl BorrowedHtBuf {
     }
     pub fn tail_locked() -> Result<Self> {
         let frame = &mut context::current_mut().syscall_tail;
-        match mem::replace(frame, SyscallFrame::Dummy) {
+        match core::mem::replace(frame, SyscallFrame::Dummy) {
             SyscallFrame::Free(free_frame) => {
                 *frame = SyscallFrame::Used {
                     _frame: free_frame.get(),

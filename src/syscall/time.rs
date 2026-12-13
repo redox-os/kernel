@@ -39,9 +39,7 @@ pub fn nanosleep(
     {
         let mut context = context::current_mut();
 
-        if let Some((tctl, pctl, _)) = context.sigcontrol()
-            && tctl.currently_pending_unblocked(pctl) != 0
-        {
+        if context.is_interrupted() {
             return Err(Error::new(EINTR));
         }
         context.wake = Some(end);

@@ -137,9 +137,7 @@ pub fn futex(
                     // Drop and block this context
                     drop(addr_space_guard);
 
-                    if let Some((tctl, pctl, _)) = context.sigcontrol()
-                        && tctl.currently_pending_unblocked(pctl) != 0
-                    {
+                    if context.is_interrupted() {
                         return Err(Error::new(EINTR));
                     }
                     context.wake = timeout_opt.map(|time| time.to_nanos());
@@ -244,10 +242,7 @@ pub fn futex(
             let signaled = if awaken_by_futex_wake {
                 // Signal can still arrive even if already woken up, in that case we want to assume EINTR happened
                 let context = context::current_ref();
-                if context
-                    .sigcontrol()
-                    .is_none_or(|(control, pctl, _)| control.currently_pending_unblocked(pctl) == 0)
-                {
+                if !context.is_interrupted() {
                     return Ok(0);
                 } else {
                     true

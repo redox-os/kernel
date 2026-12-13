@@ -7,13 +7,15 @@ use alloc::{
     sync::{Arc, Weak},
 };
 use core::{
-    cell::{Ref, RefMut},
+    cell::{BorrowError, Ref, RefMut},
     cmp::Reverse,
     num::NonZeroUsize,
     ops::{Deref, DerefMut},
 };
 use syscall::MAX_CPU_COUNT;
 
+#[cfg(feature = "busy_panic")]
+use crate::sync::DEADLOCK_SPIN_CAP;
 use crate::{
     context::memory::AddrSpaceWrapper,
     cpu_set::{LogicalCpuId, LogicalCpuSet},
@@ -143,7 +145,7 @@ pub fn contexts_mut(token: LockToken<'_, L1>) -> RwLockWriteGuard<'_, L2, BTreeS
 }
 
 pub fn unblock_context(context_lock: &Arc<ContextLock>, token: &mut LockToken<'_, L3>) -> bool {
-    if crate::context::is_current(context_lock) {
+    if context_lock.is_current() {
         return crate::context::current_mut().unblock_no_ipi();
     }
 
@@ -198,15 +200,15 @@ pub fn wakeup_context(
         .push(weak);
 }
 
+#[cfg_attr(feature = "drop_panic", track_caller)]
 pub fn try_stop_context<T>(
     context_ref: &Arc<ContextLock>,
     token: &mut CleanLockToken,
     callback: impl FnOnce(&mut Context, LockToken<'_, L4>) -> Result<T>,
 ) -> Result<T> {
-    if is_current(context_ref) {
+    if context_ref.is_current() {
         return callback(&mut current_mut(), token.downgrade());
     }
-
     // Try before stopping
     for _ in 0..16 {
         if let Some(mut guard) = context_ref.try_write(token.token()) {
@@ -224,11 +226,19 @@ pub fn try_stop_context<T>(
     context_ref.inc_stop_request();
 
     // Wait until stopped
+    #[cfg(feature = "busy_panic")]
+    let mut i = DEADLOCK_SPIN_CAP >> 3;
     let mut guard = loop {
         if let Some(guard) = context_ref.try_write(token.token()) {
             break guard;
         }
-
+        #[cfg(feature = "busy_panic")]
+        {
+            i -= 1;
+            if i == 0 {
+                panic!("Deadlock at try_stop_context may have triggered")
+            }
+        }
         crate::ipi::ipi(crate::ipi::IpiKind::Switch, crate::ipi::IpiTarget::Other);
         crate::percpu::PercpuBlock::current().maybe_handle_tlb_shootdown();
         switch(token);
@@ -274,7 +284,7 @@ pub fn init(token: &mut CleanLockToken, kstack: Kstack) {
     context.status = Status::Runnable;
     context.cpu_id = Some(cpu_id);
 
-    let context_lock = Arc::new(ContextLock::new(context));
+    let context_lock = Arc::new(ContextLock::new(context, true));
     context_lock.set_cpu_id(cpu_id);
 
     let context_ref = ContextRef(Arc::clone(&context_lock));
@@ -304,7 +314,7 @@ pub fn current_ref() -> Ref<'static, ArcContextLockWriteGuard> {
                 guard
             }
             Err(_) => panic!(
-                "current() borrow failed at {caller}; already borrowed at {:?}",
+                "current_ref() borrow failed at {caller}; already borrowed at {:?}",
                 percpu.switch_internals.last_borrow.get()
             ),
         }
@@ -314,7 +324,7 @@ pub fn current_ref() -> Ref<'static, ArcContextLockWriteGuard> {
         percpu
             .switch_internals
             .current_context()
-            .expect("current() already borrowed")
+            .expect("current_ref() already borrowed")
     }
 }
 
@@ -344,17 +354,34 @@ pub fn current_mut() -> RefMut<'static, ArcContextLockWriteGuard> {
     }
 }
 
-pub fn try_current() -> Option<Ref<'static, ArcContextLockWriteGuard>> {
-    PercpuBlock::current()
-        .switch_internals
-        .current_context_raw()
+#[cfg_attr(feature = "drop_panic", track_caller)]
+pub fn try_current_ref() -> Option<Ref<'static, ArcContextLockWriteGuard>> {
+    let percpu = PercpuBlock::current();
+    #[cfg(feature = "drop_panic")]
+    {
+        let caller = core::panic::Location::caller();
+        match try_current() {
+            Ok(guard) => {
+                percpu.switch_internals.last_borrow.set(Some(caller));
+                guard
+            }
+            Err(_) => panic!(
+                "try_current_ref() borrow failed at {caller}; already borrowed at {:?}",
+                percpu.switch_internals.last_borrow.get()
+            ),
+        }
+    }
+    #[cfg(not(feature = "drop_panic"))]
+    {
+        try_current().expect("try_current_ref() already borrowed")
+    }
 }
-pub fn is_current(context: &Arc<ContextLock>) -> bool {
+
+#[inline]
+pub fn try_current() -> Result<Option<Ref<'static, ArcContextLockWriteGuard>>, BorrowError> {
     PercpuBlock::current()
         .switch_internals
         .current_context_raw()
-        .as_ref()
-        .is_some_and(|current| Arc::ptr_eq(current.rwlock(), context))
 }
 
 pub enum ContextReadGuard<'a> {
@@ -505,7 +532,7 @@ pub fn spawn(
     context.userspace = userspace_allowed;
     init(&mut context);
 
-    let context_lock = Arc::new(ContextLock::new(context));
+    let context_lock = Arc::new(ContextLock::new(context, false));
     let context_ref = ContextRef(Arc::clone(&context_lock));
     contexts_mut(token.downgrade()).insert(context_ref);
 

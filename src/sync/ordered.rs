@@ -444,38 +444,6 @@ impl<L: Level, T> RwLock<L, T> {
         }
     }
 
-    #[cfg_attr(feature = "busy_panic", track_caller)]
-    pub fn upgradeable_read<'a, LP: Lower<L> + 'a>(
-        &'a self,
-        lock_token: LockToken<'a, LP>,
-    ) -> RwLockUpgradableGuard<'a, L, T> {
-        let inner = {
-            #[cfg(feature = "busy_panic")]
-            let mut i = DEADLOCK_SPIN_CAP;
-            let my_percpu = PercpuBlock::current();
-            loop {
-                match self.inner.try_upgradeable_read() {
-                    Some(inner) => break inner,
-                    None => {
-                        my_percpu.maybe_handle_tlb_shootdown();
-                        core::hint::spin_loop();
-                        #[cfg(feature = "busy_panic")]
-                        {
-                            i -= 1;
-                            if i == 0 {
-                                panic!("Deadlock at upgradeable_read may have triggered")
-                            }
-                        }
-                    }
-                }
-            }
-        };
-        RwLockUpgradableGuard {
-            inner,
-            lock_token: LockToken::downgraded(lock_token),
-        }
-    }
-
     pub fn try_read<'a, LP: Lower<L> + 'a>(
         &'a self,
         lock_token: LockToken<'a, LP>,
@@ -611,79 +579,6 @@ impl<L: Level, T> core::ops::Deref for RwLockReadGuard<'_, L, T> {
 
     fn deref(&self) -> &Self::Target {
         self.inner.deref()
-    }
-}
-
-/// RAII structure used to release the shared read access of a lock when dropped. Allows upgrade to RW lock
-#[clippy::has_significant_drop]
-pub struct RwLockUpgradableGuard<'a, L: Level, T> {
-    inner: spin::RwLockUpgradableGuard<'a, T>,
-    lock_token: LockToken<'a, L>,
-}
-
-impl<'a, L: Level, T> RwLockUpgradableGuard<'a, L, T> {
-    /// Split the guard into two parts, the first a reference to the held content
-    /// the second a [`LockToken`] that can be used for further locking
-    pub fn token_split(&mut self) -> (&T, LockToken<'_, L>) {
-        (&self.inner, self.lock_token.token())
-    }
-
-    /// Upgrade to RW lock
-    pub fn upgrade(self) -> RwLockWriteGuard<'a, L, T> {
-        RwLockWriteGuard {
-            inner: spin::RwLockUpgradableGuard::upgrade(self.inner),
-            lock_token: self.lock_token,
-        }
-    }
-
-    /// Drop this Guard and extract the token to be reused for another write lock with reupgradeable_read()
-    pub fn into_token(self) -> LockToken<'a, L> {
-        drop(self.inner);
-        self.lock_token
-    }
-}
-
-impl<L: Level, T> core::ops::Deref for RwLockUpgradableGuard<'_, L, T> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target {
-        self.inner.deref()
-    }
-}
-
-#[clippy::has_significant_drop]
-pub struct ArcRwLockReadGuard<L: Level + 'static, T> {
-    rwlock: Arc<RwLock<L, T>>,
-}
-
-impl<L: Level, T> ArcRwLockReadGuard<L, T> {
-    pub fn rwlock(s: &Self) -> &Arc<RwLock<L, T>> {
-        &s.rwlock
-    }
-}
-
-impl<L: Level, T> core::ops::Deref for ArcRwLockReadGuard<L, T> {
-    type Target = T;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        unsafe { &*self.rwlock.inner.as_mut_ptr() }
-    }
-}
-
-impl<L: Level, T> core::ops::DerefMut for ArcRwLockReadGuard<L, T> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        unsafe { &mut *self.rwlock.inner.as_mut_ptr() }
-    }
-}
-
-impl<L: Level, T> Drop for ArcRwLockReadGuard<L, T> {
-    #[inline]
-    fn drop(&mut self) {
-        unsafe {
-            self.rwlock.inner.force_read_decrement();
-        }
     }
 }
 

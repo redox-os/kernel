@@ -105,6 +105,7 @@ enum ContextHandle {
     // TODO: Remove this once openat is implemented, or allow openat-via-dup via e.g. the top-level
     // directory.
     OpenViaDup,
+    OwnedContext,
     SchedAffinity,
 
     MmapMinAddr(Arc<AddrSpaceWrapper>),
@@ -257,7 +258,7 @@ impl ProcScheme {
                             id.get(),
                             Handle {
                                 context,
-                                kind: ContextHandle::OpenViaDup,
+                                kind: ContextHandle::OwnedContext,
                             },
                         );
                         return Ok((id.get(), InternalFlags::empty()));
@@ -377,16 +378,18 @@ impl KernelScheme for ProcScheme {
             .remove(&id)
             .ok_or(Error::new(EBADF))?;
 
-        match handle {
-            Handle {
-                context,
-                kind:
-                    ContextHandle::AwaitingAddrSpaceChange {
-                        new,
-                        new_sp,
-                        new_ip,
-                        arg1,
-                    },
+        let context = handle.context;
+        match handle.kind {
+            ContextHandle::OwnedContext => {
+                let context_ref = context::ContextRef(context);
+                assert!(context::contexts_mut(token.downgrade()).remove(&context_ref));
+                drop(context_ref);
+            }
+            ContextHandle::AwaitingAddrSpaceChange {
+                new,
+                new_sp,
+                new_ip,
+                arg1,
             } => {
                 let old_ctx = try_stop_context(&context, token, |ctx, token| {
                     let regs = ctx.regs_mut().ok_or(Error::new(EBADFD))?;
@@ -411,19 +414,12 @@ impl KernelScheme for ProcScheme {
                     token,
                 );
             }
-            Handle {
-                kind: ContextHandle::AddrSpace { addrspace } | ContextHandle::MmapMinAddr(addrspace),
-                ..
-            } => {
+            ContextHandle::AddrSpace { addrspace } | ContextHandle::MmapMinAddr(addrspace) => {
                 if let Some(addrspace) = Arc::into_inner(addrspace) {
                     addrspace.into_drop(token);
                 }
             }
-
-            Handle {
-                kind: ContextHandle::AwaitingFiletableChange { new_ft },
-                context,
-            } => {
+            ContextHandle::AwaitingFiletableChange { new_ft } => {
                 let old_ft = try_stop_context(&context, token, |ctx, _| {
                     Ok(core::mem::replace(&mut ctx.files, new_ft))
                 })?;
@@ -431,6 +427,7 @@ impl KernelScheme for ProcScheme {
             }
             _ => (),
         }
+
         Ok(())
     }
     fn kfmap(
@@ -679,7 +676,7 @@ impl KernelScheme for ProcScheme {
                         .map(|(r, fl)| OpenResult::SchemeLocal(r, fl))
                 }
                 Handle {
-                    kind: ContextHandle::OpenViaDup,
+                    kind: ContextHandle::OpenViaDup | ContextHandle::OwnedContext,
                     context,
                 } => {
                     return self
@@ -1227,7 +1224,7 @@ impl ContextHandle {
                         Ok(size_of::<usize>())
                     }
                     ContextVerb::ForceKill => {
-                        if context::is_current(&context) {
+                        if context.is_current() {
                             //trace!("FORCEKILL SELF {} {}", context.debug_id, context.pid);
                             // The following functionality simplifies the cleanup step when detached threads
                             // terminate.
@@ -1319,7 +1316,7 @@ impl ContextHandle {
                 }
                 Ok(size_of::<ProcSchemeAttrs>())
             }
-            ContextHandle::OpenViaDup => {
+            ContextHandle::OpenViaDup | ContextHandle::OwnedContext => {
                 let mut args = buf.usizes();
 
                 let user_data = args.next().ok_or(Error::new(EINVAL))??;
@@ -1329,7 +1326,7 @@ impl ContextHandle {
 
                 match context_verb {
                     ContextVerb::ForceKill => {
-                        if context::is_current(&context) {
+                        if context.is_current() {
                             //trace!("FORCEKILL SELF {} {}", context.debug_id, context.pid);
                             // The following functionality simplifies the cleanup step when detached threads
                             // terminate.
@@ -1555,7 +1552,7 @@ impl ContextHandle {
         token: &mut CleanLockToken,
     ) -> Result<usize> {
         match self {
-            ContextHandle::OpenViaDup => {
+            ContextHandle::OpenViaDup | ContextHandle::OwnedContext => {
                 let verb: u8 = (*metadata.first().ok_or(Error::new(EINVAL))?)
                     .try_into()
                     .map_err(|_| Error::new(EINVAL))?;
@@ -1734,7 +1731,7 @@ fn write_env_regs(
     regs: EnvRegisters,
     token: &mut CleanLockToken,
 ) -> Result<()> {
-    if context::is_current(context) {
+    if context.is_current() {
         context::current_mut().write_current_env_regs(regs)
     } else {
         try_stop_context(context, token, |context, _| context.write_env_regs(regs))
@@ -1742,7 +1739,7 @@ fn write_env_regs(
 }
 
 fn read_env_regs(context: &Arc<ContextLock>, token: &mut CleanLockToken) -> Result<EnvRegisters> {
-    if context::is_current(&context) {
+    if context.is_current() {
         context::current_ref().read_current_env_regs()
     } else {
         try_stop_context(context, token, |context, _| context.read_env_regs())

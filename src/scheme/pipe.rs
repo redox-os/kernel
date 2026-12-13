@@ -113,9 +113,9 @@ impl KernelScheme for PipeScheme {
             }
         } else {
             let writer_alive = pipe.writer_is_alive.load(Ordering::Acquire);
-            if flags.contains(EVENT_READ)
-                && (!pipe.queue.lock(token.token()).is_empty() || !writer_alive)
-            {
+            let has_data = !pipe.queue.lock(token.token()).is_empty()
+                || !pipe.fd_queue.lock(token.token()).is_empty();
+            if flags.contains(EVENT_READ) && (has_data || !writer_alive) {
                 ready |= EVENT_READ;
             }
             if !writer_alive {
@@ -129,17 +129,33 @@ impl KernelScheme for PipeScheme {
     fn close(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {
         let (is_write_not_read, key) = from_raw_id(id);
 
-        let pipe = Self::get_pipe(key, token)?;
+        let pipe = {
+            let mut pipes = PIPES.write(token.token());
+            match pipes.get(&key) {
+                Some(Handle::Pipe(pipe)) => Arc::clone(pipe),
+                Some(Handle::SchemeRoot) => {
+                    pipes.remove(&key);
+                    return Ok(());
+                }
+                None => return Err(Error::new(EBADF)),
+            }
+        };
         let scheme_id = GlobalSchemes::Pipe.scheme_id();
 
         let can_remove = if is_write_not_read {
             pipe.writer_is_alive.store(false, Ordering::SeqCst);
+            // Atomic fence with kread/kfdread
+            drop(pipe.queue.lock(token.token()));
+            drop(pipe.fd_queue.lock(token.token()));
             event::trigger(scheme_id, key, EVENT_READ | EVENT_HUP, token);
             pipe.read_condition.notify(token);
 
             !pipe.reader_is_alive.load(Ordering::SeqCst)
         } else {
             pipe.reader_is_alive.store(false, Ordering::SeqCst);
+            // Atomic fence with kread/kfdread
+            drop(pipe.queue.lock(token.token()));
+            drop(pipe.fd_queue.lock(token.token()));
             event::trigger(
                 scheme_id,
                 key | WRITE_NOT_READ_BIT,
@@ -156,22 +172,14 @@ impl KernelScheme for PipeScheme {
             if let Some(Handle::Pipe(pipe)) = handle
                 && let Some(pipe) = Arc::into_inner(pipe)
             {
-                {
-                    pipe.read_condition.into_drop(token);
-                }
-                {
-                    pipe.write_condition.into_drop(token);
-                }
+                pipe.read_condition.into_drop(token);
+                pipe.write_condition.into_drop(token);
             }
         }
 
         if let Some(pipe) = Arc::into_inner(pipe) {
-            {
-                pipe.read_condition.into_drop(token);
-            }
-            {
-                pipe.write_condition.into_drop(token);
-            }
+            pipe.read_condition.into_drop(token);
+            pipe.write_condition.into_drop(token);
         }
 
         Ok(())
@@ -429,19 +437,11 @@ impl KernelScheme for PipeScheme {
                 return Ok(0);
             }
 
-            let before_len = vec.len();
-
-            for desc in descs.drain(..) {
-                if vec.len() < crate::context::CONTEXT_MAX_FILES {
-                    vec.push_back(desc);
-                } else {
-                    break;
-                }
-            }
-
-            let fds_written = vec.len() - before_len;
+            let space = crate::context::CONTEXT_MAX_FILES.saturating_sub(vec.len());
+            let fds_written = core::cmp::min(space, descs.len());
 
             if fds_written > 0 {
+                vec.extend(descs.drain(..fds_written));
                 event::trigger_locked(
                     GlobalSchemes::Pipe.scheme_id(),
                     key,

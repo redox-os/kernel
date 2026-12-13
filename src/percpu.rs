@@ -17,6 +17,7 @@ use crate::{
         empty_cr3,
         memory::{AddrSpaceSwitchReadGuard, AddrSpaceWrapper},
         switch::ContextSwitchPercpu,
+        ArcContextLockWriteGuard,
     },
     cpu_set::{LogicalCpuId, LogicalCpuSet, MAX_CPU_COUNT},
     cpu_stats::{CpuStats, CpuStatsData},
@@ -35,8 +36,9 @@ pub struct PercpuBlock {
     /// Context management
     pub switch_internals: ContextSwitchPercpu,
 
+    /// TODO: this should be removed, but it's proven to be very hard,
+    /// it's too entangled with maybe_handle_tlb_shootdown during context switch.
     pub current_addrsp: RefCell<Option<Arc<AddrSpaceWrapper>>>,
-    pub new_addrsp_guard: Cell<Option<AddrSpaceSwitchReadGuard>>,
     pub wants_tlb_shootdown: AtomicBool,
 
     // TODO: Put mailbox queues here, e.g. for TLB shootdown? Just be sure to 128-byte align it
@@ -130,21 +132,6 @@ pub fn shootdown_tlb_ipi(target: Option<LogicalCpuId>) {
         }
     }
 }
-impl PercpuBlock {
-    pub fn maybe_handle_tlb_shootdown(&self) {
-        #[expect(clippy::bool_comparison)]
-        if self.wants_tlb_shootdown.swap(false, Ordering::Relaxed) == false {
-            return;
-        }
-
-        // TODO: Finer-grained flush
-        crate::memory::RmmA::invalidate_all();
-
-        if let Some(addrsp) = &*self.current_addrsp.borrow() {
-            addrsp.tlb_ack.fetch_add(1, Ordering::Release);
-        }
-    }
-}
 
 #[cfg(test)]
 impl PercpuBlock {
@@ -164,28 +151,42 @@ std::thread_local! {
     pub static MOCK_CURRENT_PERCPU: std::cell::Cell<*const PercpuBlock> = const { std::cell::Cell::new(core::ptr::null()) };
 }
 
-pub unsafe fn switch_arch_hook() {
-    unsafe {
-        let percpu = PercpuBlock::current();
+impl PercpuBlock {
+    pub unsafe fn switch_arch_hook(
+        &self,
+        prev_guard: ArcContextLockWriteGuard,
+        next_guard: ArcContextLockWriteGuard,
+        next_addrsp_guard: Option<AddrSpaceSwitchReadGuard>,
+    ) {
+        debug_assert_eq!(self as *const Self, PercpuBlock::current() as *const Self);
 
-        let cur_addrsp = percpu.current_addrsp.borrow();
-        let (next_addrsp_guard, next_addrsp) = percpu
-            .new_addrsp_guard
-            .take()
-            .map(|s| (Some(s.lock), Some(s.arc)))
-            .unwrap_or((None, None));
+        unsafe {
+            self.switch_addr_space(prev_guard.addr_space_ref().ok(), next_addrsp_guard.as_ref());
+            self.switch_internals.set_current_context(next_guard);
+        }
+        drop(prev_guard);
+        drop(next_addrsp_guard);
+    }
 
-        let retain_pgtbl = match (&*cur_addrsp, &next_addrsp) {
-            (Some(p), Some(n)) => Arc::ptr_eq(p, n),
-            (Some(_), None) | (None, Some(_)) => false,
-            (None, None) => true,
-        };
+    pub(crate) unsafe fn switch_addr_space(
+        &self,
+        prev_addrsp: Option<&Arc<AddrSpaceWrapper>>,
+        next_addrsp: Option<&AddrSpaceSwitchReadGuard>,
+    ) {
+        let retain_pgtbl = AddrSpaceWrapper::is_eq(prev_addrsp, next_addrsp.map(|c| &c.arc));
+
         if retain_pgtbl {
             // If we are not switching to a different address space, we can simply return early.
             return;
         }
-        if let Some(prev_addrsp) = &*cur_addrsp {
-            prev_addrsp.used_by.atomic_clear(percpu.cpu_id);
+
+        assert!(AddrSpaceWrapper::is_eq(
+            self.current_addrsp.borrow().as_ref(),
+            prev_addrsp,
+        ));
+
+        if let Some(prev) = prev_addrsp {
+            prev.used_by.atomic_clear(self.cpu_id);
 
             // See [`Flusher::flush`].
             //
@@ -197,36 +198,45 @@ pub unsafe fn switch_arch_hook() {
             // never ACKed.
             core::sync::atomic::fence(Ordering::SeqCst);
 
-            percpu.maybe_handle_tlb_shootdown();
+            self.maybe_handle_tlb_shootdown();
         }
-
-        drop(cur_addrsp);
 
         // Tell future TLB shootdown handlers that old_addrsp_tmp is no longer the current address
         // space.
-        *percpu.current_addrsp.borrow_mut() = next_addrsp;
+        *self.current_addrsp.borrow_mut() = next_addrsp.as_ref().map(|s| s.arc.clone());
 
-        if let Some(next_addrsp) = &*percpu.current_addrsp.borrow() {
-            next_addrsp.used_by.atomic_set(percpu.cpu_id);
-        }
-        match next_addrsp_guard {
-            Some(next_addrsp) => {
-                next_addrsp.table.utable.make_current();
-                drop(next_addrsp);
+        match next_addrsp {
+            Some(next) => {
+                next.arc.used_by.atomic_set(self.cpu_id);
+                unsafe {
+                    next.lock.table.utable.make_current();
+                }
             }
-            _ => {
+            None => unsafe {
                 crate::memory::RmmA::set_table(rmm::TableKind::User, empty_cr3());
-            }
+            },
         }
     }
-}
-impl PercpuBlock {
+
+    pub fn maybe_handle_tlb_shootdown(&self) {
+        #[expect(clippy::bool_comparison)]
+        if self.wants_tlb_shootdown.swap(false, Ordering::Relaxed) == false {
+            return;
+        }
+
+        // TODO: Finer-grained flush
+        crate::memory::RmmA::invalidate_all();
+
+        if let Some(addrsp) = &*self.current_addrsp.borrow() {
+            addrsp.tlb_ack.fetch_add(1, Ordering::Release);
+        }
+    }
+
     pub const fn init(cpu_id: LogicalCpuId) -> Self {
         Self {
             cpu_id,
             switch_internals: ContextSwitchPercpu::default(),
             current_addrsp: RefCell::new(None),
-            new_addrsp_guard: Cell::new(None),
             wants_tlb_shootdown: AtomicBool::new(false),
             ptrace_flags: Cell::new(PtraceFlags::empty()),
             ptrace_session: RefCell::new(None),
