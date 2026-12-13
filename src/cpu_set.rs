@@ -1,5 +1,4 @@
 use core::{
-    array,
     fmt::Display,
     sync::atomic::{AtomicUsize, Ordering},
 };

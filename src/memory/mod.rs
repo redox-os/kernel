@@ -1437,8 +1437,8 @@ pub fn page_fault_handler(
                     } else {
                         let res = crate::syscall::prep_exit_context(&mut ctx_guard);
                         crate::syscall::post_exit_context(&mut ctx_guard, None);
-                        let lock = ctx_guard.into_rwlock();
-                        crate::syscall::exit_context(res, &mut token, lock);
+                        drop(ctx_guard);
+                        crate::syscall::exit_context(res, &mut token);
                     }
                 }
                 Err(PfError::Segv | PfError::RecursionLimitExceeded) => break,

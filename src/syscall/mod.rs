@@ -16,7 +16,7 @@ use self::{
     data::{Map, TimeSpec},
     debug::{debug_end, debug_start},
     error::{Error, Result, EINVAL, ENOSYS},
-    flag::{CallFlags, EventFlags, MapFlags, RwFlags},
+    flag::{CallFlags, EventFlags, MapFlags},
     number::*,
     usercopy::UserSlice,
 };

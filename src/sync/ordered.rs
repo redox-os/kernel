@@ -51,7 +51,6 @@
 //! *g2 = 11;
 //! *g1 = 12;
 //! ```
-use alloc::sync::Arc;
 use core::marker::PhantomData;
 
 use crate::percpu::PercpuBlock;

@@ -33,7 +33,6 @@ use crate::{
 use crate::syscall::error::{Error, Result, EAGAIN, EBADF, EEXIST, EINVAL, EMFILE, ENOMEM, ESRCH};
 
 use super::{
-    empty_cr3,
     memory::{AddrSpaceWrapper, GrantFileRef},
     ContextQueueKey,
 };

@@ -18,7 +18,7 @@ use syscall::MAX_CPU_COUNT;
 use crate::sync::DEADLOCK_SPIN_CAP;
 use crate::{
     context::memory::AddrSpaceWrapper,
-    cpu_set::{LogicalCpuId, LogicalCpuSet},
+    cpu_set::LogicalCpuId,
     cpu_stats::{CpuState, CpuStatsData},
     ipi::{ipi, IpiKind, IpiTarget},
     memory::{RmmA, RmmArch, TableKind},

@@ -5,7 +5,6 @@ use alloc::{
 };
 use arrayvec::ArrayString;
 use core::fmt::Write;
-use syscall::ESRCH;
 
 use crate::{
     context::{self, Status},
