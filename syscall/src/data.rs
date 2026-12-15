@@ -236,8 +236,17 @@ impl TimeSpec {
             tv_nsec: (nanos % NANOS_PER_SEC) as i32, // guaranteed to never overflow
         }
     }
+    // TODO: deprecate
     pub fn to_nanos(&self) -> u128 {
         self.tv_sec as u128 * NANOS_PER_SEC + self.tv_nsec as u128
+    }
+    pub fn to_nanos_checked(&self) -> Result<u128> {
+        let tv_sec = u128::try_from(self.tv_sec).ok().ok_or(Error::new(EINVAL))?;
+        let tv_nsec = u128::try_from(self.tv_nsec)
+            .ok()
+            .filter(|s| *s < 1_000_000_000)
+            .ok_or(Error::new(EINVAL))?;
+        Ok(tv_sec * NANOS_PER_SEC + tv_nsec)
     }
 }
 
@@ -257,6 +266,46 @@ impl DerefMut for TimeSpec {
     fn deref_mut(&mut self) -> &mut [u8] {
         unsafe {
             slice::from_raw_parts_mut(self as *mut TimeSpec as *mut u8, mem::size_of::<TimeSpec>())
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct TimeSpecPair(pub [TimeSpec; 2]);
+
+impl TimeSpecPair {
+    pub fn from_nanos(nanos: [u128; 2]) -> Self {
+        Self(nanos.map(TimeSpec::from_nanos))
+    }
+    pub fn to_nanos_checked(&self) -> Result<[u128; 2]> {
+        Ok([self.0[0].to_nanos_checked()?, self.0[1].to_nanos_checked()?])
+    }
+}
+
+impl From<[TimeSpec; 2]> for TimeSpecPair {
+    fn from(value: [TimeSpec; 2]) -> Self {
+        Self(value)
+    }
+}
+
+impl From<TimeSpecPair> for [TimeSpec; 2] {
+    fn from(value: TimeSpecPair) -> [TimeSpec; 2] {
+        value.0
+    }
+}
+
+impl Deref for TimeSpecPair {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        unsafe { slice::from_raw_parts(self.0.as_ptr().cast(), mem::size_of::<TimeSpec>() * 2) }
+    }
+}
+
+impl DerefMut for TimeSpecPair {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        unsafe {
+            slice::from_raw_parts_mut(self.0.as_mut_ptr().cast(), mem::size_of::<TimeSpec>() * 2)
         }
     }
 }
