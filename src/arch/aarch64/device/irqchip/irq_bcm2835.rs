@@ -90,7 +90,7 @@ impl Bcm2835ArmInterruptController {
 
             if let Some(interrupt_parent) = node.raw_property("interrupt-parent") {
                 let phandle = PHandle::new(interrupt_parent.as_value::<u32>().unwrap());
-                let irq = get_interrupt(node, 0).unwrap();
+                let irq = get_interrupt(fdt, node, 0).unwrap();
                 let ic_idx = IRQ_CHIP.phandle_to_ic_idx(phandle).unwrap();
                 //PHYS_NONSECURE_PPI only
                 let virq = IRQ_CHIP.irq_chip_list.chips[ic_idx]
