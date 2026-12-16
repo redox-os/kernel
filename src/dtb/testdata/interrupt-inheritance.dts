@@ -1,0 +1,16 @@
+/dts-v1/;
+/ {
+    interrupt-parent = <&gic>;
+    gic: interrupt-controller {
+        interrupt-controller;
+        #interrupt-cells = <3>;
+        #address-cells = <0>;
+    };
+    soc {
+        bus {
+            uart { interrupts = <0 121 4>; };
+            extended { interrupts-extended = <&gic 0 122 4>; interrupts = <0 123 4>; };
+            malformed { interrupts = <0 121>; };
+        };
+    };
+};

@@ -7,7 +7,7 @@ use crate::dtb::irqchip::IrqCell;
 use crate::startup::memory::{register_memory_region, BootloaderMemoryKind};
 use core::slice;
 #[cfg(dtb)]
-use fdt::properties::interrupts::Interrupts;
+use fdt::properties::interrupts::ExtendedInterrupts;
 use fdt::{
     properties::{
         cells::{AddressCells, CellSizes, SizeCells},
@@ -580,31 +580,65 @@ pub fn get_mmio_address(
 
 #[cfg_attr(not(dtb), expect(dead_code))]
 pub fn interrupt_parent<'a>(fdt: &Fdt<'a>, node: FdtNode<'a>) -> Option<FdtNode<'a>> {
-    // FIXME traverse device tree up
-    node.property::<InterruptParent>()
-        .or_else(|| {
-            fdt.find_node("/soc")
-                .and_then(|soc| soc.property::<InterruptParent>())
-        })
-        .or_else(|| {
-            fdt.find_node("/")
-                .and_then(|node| node.property::<InterruptParent>())
-        })
-        .map(|parent| (*parent).clone())
+    resolved_interrupt_parent(fdt, node)
+}
+
+// The FDT crate resolves one parent hop and drops the parent's ancestry.
+// Reacquire each node from the tree before continuing through bus ancestors.
+fn resolved_interrupt_parent<'a>(fdt: &Fdt<'a>, node: FdtNode<'_>) -> Option<FdtNode<'a>> {
+    let mut id = node.id();
+    for _ in 0..64 {
+        let root = fdt.find_node("/")?;
+        let node = if id == root.id() {
+            root
+        } else {
+            fdt.all_nodes().find(|(_, node)| node.id() == id)?.1
+        };
+        let parent = *node.property::<InterruptParent>()?;
+        if parent.property::<InterruptCells>().is_some() {
+            return Some(parent);
+        }
+        id = parent.id();
+    }
+    None
 }
 
 #[cfg(dtb)]
-pub fn get_interrupt(node: &FdtNode, idx: usize) -> Option<IrqCell> {
-    let interrupts = node.property::<Interrupts>()?;
-    match interrupts {
-        Interrupts::Legacy(interrupts) => interrupts
-            .iter()
-            .nth(idx)
-            .and_then(IrqCell::from_interrupt_specifier),
-        Interrupts::Extended(interrupts) => interrupts.iter().nth(idx).and_then(|interrupt| {
-            IrqCell::from_interrupt_specifier(interrupt.interrupt_specifier())
-        }),
+fn legacy_interrupts(
+    fdt: &Fdt<'_>,
+    node: FdtNode<'_>,
+) -> Option<(PHandle, alloc::vec::Vec<IrqCell>)> {
+    let bytes = node.raw_property("interrupts")?.value;
+    let parent = resolved_interrupt_parent(fdt, node)?;
+    let cells = parent.property::<InterruptCells>()?.0 as usize;
+    if !(1..=3).contains(&cells) || bytes.len() % (cells * 4) != 0 {
+        return None;
     }
+    let interrupts = bytes
+        .chunks_exact(cells * 4)
+        .map(|chunk| {
+            let mut values = chunk
+                .chunks_exact(4)
+                .map(|cell| u32::from_be_bytes(cell.try_into().unwrap()));
+            let a = values.next().unwrap();
+            match cells {
+                1 => IrqCell::L1(a),
+                2 => IrqCell::L2(a, values.next().unwrap()),
+                _ => IrqCell::L3(a, values.next().unwrap(), values.next().unwrap()),
+            }
+        })
+        .collect();
+    Some((parent.property::<PHandle>()?, interrupts))
+}
+
+#[cfg(dtb)]
+pub fn get_interrupt(fdt: &Fdt, node: &FdtNode, idx: usize) -> Option<IrqCell> {
+    if let Some(interrupts) = node.property::<ExtendedInterrupts>() {
+        return interrupts.iter().nth(idx).and_then(|interrupt| {
+            IrqCell::from_interrupt_specifier(interrupt.interrupt_specifier())
+        });
+    }
+    legacy_interrupts(fdt, *node)?.1.get(idx).copied()
 }
 
 pub fn diag_uart_node<'a>(dtb: &Fdt<'a>) -> Option<FdtNode<'a>> {
@@ -676,6 +710,34 @@ mod tests {
     static MMIO_DTB: &AlignedDtb<1190> = &AlignedDtb(*include_bytes!("testdata/mmio.dtb"));
     static INVALID_RESERVED_MEMORY_DTB: &AlignedDtb<302> =
         &AlignedDtb(*include_bytes!("testdata/invalid-reserved-memory.dtb"));
+
+    #[cfg(dtb)]
+    #[test]
+    fn inherits_interrupt_domain_through_nested_buses() {
+        let data = AlignedDtb::<468>(*include_bytes!("testdata/interrupt-inheritance.dtb"));
+        let fdt = data.fdt();
+        let uart = fdt.find_node("/soc/bus/uart").unwrap();
+        assert!(matches!(
+            super::get_interrupt(&fdt, &uart, 0),
+            Some(super::IrqCell::L3(0, 121, 4))
+        ));
+        assert!(super::get_interrupt(&fdt, &uart, 1).is_none());
+        assert_eq!(
+            super::interrupt_parent(&fdt, uart)
+                .unwrap()
+                .property::<fdt::properties::PHandle>(),
+            fdt.find_node("/interrupt-controller")
+                .unwrap()
+                .property::<fdt::properties::PHandle>()
+        );
+        let extended = fdt.find_node("/soc/bus/extended").unwrap();
+        assert!(matches!(
+            super::get_interrupt(&fdt, &extended, 0),
+            Some(super::IrqCell::L3(0, 122, 4))
+        ));
+        let malformed = fdt.find_node("/soc/bus/malformed").unwrap();
+        assert!(super::get_interrupt(&fdt, &malformed, 0).is_none());
+    }
 
     fn translated(path: &str) -> Option<usize> {
         let fdt = MMIO_DTB.fdt();
