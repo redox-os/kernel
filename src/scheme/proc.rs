@@ -218,12 +218,11 @@ impl ProcScheme {
         Ok(Some(match path {
             "addrspace" => (
                 ContextHandle::AddrSpace {
-                    addrspace: Arc::clone(
-                        context
-                            .read(token.token())
-                            .addr_space()
-                            .map_err(|_| Error::new(ENOENT))?,
-                    ),
+                    addrspace: context
+                        .read(token.token())
+                        .addr_space()
+                        .map_err(|_| Error::new(ENOENT))?
+                        .clone(),
                 },
                 true,
             ),
@@ -252,12 +251,13 @@ impl ProcScheme {
             "start" => (ContextHandle::Start, false),
             "open_via_dup" => (ContextHandle::OpenViaDup, false),
             "mmap-min-addr" => (
-                ContextHandle::MmapMinAddr(Arc::clone(
+                ContextHandle::MmapMinAddr(
                     context
                         .read(token.token())
                         .addr_space()
-                        .map_err(|_| Error::new(ENOENT))?,
-                )),
+                        .map_err(|_| Error::new(ENOENT))?
+                        .clone(),
+                ),
                 false,
             ),
             "sched-affinity" => (ContextHandle::SchedAffinity, true),
@@ -462,7 +462,7 @@ impl KernelScheme for ProcScheme {
                     ))]
                     regs.set_arg1(arg1);
 
-                    Ok(context.set_addr_space(Some(new), token))
+                    Ok(context.set_addr_space(Some((new, token))))
                 })?;
                 if let Some(old_ctx) = old_ctx
                     && let Some(addrspace) = Arc::into_inner(old_ctx)
@@ -1097,7 +1097,7 @@ impl ContextHandle {
                         }
                     };
 
-                    let addrsp = Arc::clone(context.read(token.token()).addr_space()?);
+                    let addrsp = context.read(token.token()).addr_space()?.clone();
 
                     Some(SignalState {
                         threadctl_off: validate_off(
