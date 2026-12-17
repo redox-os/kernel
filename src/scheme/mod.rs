@@ -239,7 +239,12 @@ impl SchemeList {
     }
 
     /// Create a new scheme.
-    fn insert(&self, context: Weak<ContextLock>, token: &mut CleanLockToken) -> Result<SchemeId> {
+    fn insert(
+        &self,
+        context: Weak<ContextLock>,
+        addr_space: Weak<AddrSpaceWrapper>,
+        token: &mut CleanLockToken,
+    ) -> Result<SchemeId> {
         let mut handles = handles().write(token.token());
         let id = loop {
             let mut id = SCHEME_LIST_NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -257,7 +262,7 @@ impl SchemeList {
         };
 
         let root_id = SchemeId(SCHEME_LIST_ID.load(Ordering::Relaxed));
-        let inner = Arc::new(UserInner::new(root_id, id, context));
+        let inner = Arc::new(UserInner::new(root_id, id, context, addr_space));
         let new_scheme = Handle::Scheme(KernelSchemes::User(UserScheme::new(inner)));
         assert!(handles.insert(id, new_scheme).is_none());
         Ok(id)
@@ -329,9 +334,10 @@ impl KernelScheme for SchemeList {
             return Err(Error::new(EACCES));
         };
 
-        let context = Arc::downgrade(&context::current());
+        let context = Arc::downgrade(context::current_ref().rwlock());
+        let addr_space = Arc::downgrade(context::current_ref().addr_space_ref()?);
 
-        let scheme_id = self.insert(context, token)?;
+        let scheme_id = self.insert(context, addr_space, token)?;
         Ok(OpenResult::SchemeLocal(
             scheme_id.get(),
             InternalFlags::empty(),

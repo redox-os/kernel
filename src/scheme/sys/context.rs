@@ -3,9 +3,15 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
+use arrayvec::ArrayString;
 use core::fmt::Write;
 
-use crate::{context, context::contexts, sync::CleanLockToken, syscall::error::Result};
+use crate::{
+    context::{self, Status},
+    cpu_set::LogicalCpuSet,
+    sync::CleanLockToken,
+    syscall::error::Result,
+};
 
 pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
     let mut string = format!(
@@ -23,30 +29,70 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
         "NAME"
     );
 
-    let mut rows = Vec::new();
-    {
-        let mut contexts = contexts(token.downgrade());
-        let (contexts, mut token) = contexts.token_split();
-        for context_ref in contexts.iter() {
-            let context = context_ref.read(token.token());
-            let addr_space = context.addr_space().cloned();
+    let context_refs: Vec<_> = {
+        let contexts = context::contexts(token.downgrade());
+        contexts.iter().cloned().collect()
+    };
 
-            let affinity = context.sched_affinity.to_string();
-            // TODO: sched?
-            let cpu_time_s = context.active_cpu_time / crate::time::NANOS_PER_SEC;
-            let cpu_time_ns = context.active_cpu_time % crate::time::NANOS_PER_SEC;
-            let sch_time_s = context.sched_cpu_time / crate::time::NANOS_PER_SEC;
-            let sch_time_ns = context.sched_cpu_time % crate::time::NANOS_PER_SEC;
-            let mut memory = context.kfx.len();
-            memory += context.kstack.len();
-            let (status, cpuid) = (context.status.clone(), context.cpu_id);
-            let (pid, euid, egid) = (context.pid, context.euid, context.egid);
-            let (running, is_awake) = (context.running, context.wake.is_some());
-            let name = context.name;
-            drop(context);
+    let mut rows = Vec::with_capacity(context_refs.len());
+    {
+        for context_ref in context_refs {
+            let running = context_ref.cpu_id().is_some();
+
+            let (
+                addr_space,
+                affinity,
+                active_cpu_time,
+                sched_cpu_time,
+                memory,
+                status,
+                cpuid,
+                pid,
+                euid,
+                egid,
+                is_awake,
+                name,
+            ) = if !context_ref.is_kernel() {
+                context::try_stop_context(&context_ref, token, |context, _| {
+                    Ok((
+                        context.addr_space().ok(),
+                        context.sched_affinity.to_string(),
+                        context.active_cpu_time,
+                        context.sched_cpu_time,
+                        context.kfx.len() + context.kstack.len(),
+                        context.status.clone(),
+                        context.cpu_id,
+                        context.pid,
+                        context.euid,
+                        context.egid,
+                        context.wake.is_some(),
+                        context.name,
+                    ))
+                })?
+            } else {
+                (
+                    None,
+                    LogicalCpuSet::all().to_string(),
+                    0,
+                    0,
+                    0,
+                    Status::Runnable,
+                    context_ref.cpu_id(),
+                    0,
+                    0,
+                    0,
+                    true,
+                    ArrayString::from("[kmain]").unwrap(),
+                )
+            };
+
+            let cpu_time_s = active_cpu_time / crate::time::NANOS_PER_SEC;
+            let cpu_time_ns = active_cpu_time % crate::time::NANOS_PER_SEC;
+            let sch_time_s = sched_cpu_time / crate::time::NANOS_PER_SEC;
+            let sch_time_ns = sched_cpu_time % crate::time::NANOS_PER_SEC;
 
             let heap = match addr_space {
-                Ok(addr_space) => {
+                Some(addr_space) => {
                     let addr_space_guard = addr_space.acquire_read(token.downgrade());
                     let mut private_memory = 0;
                     let mut shared_memory = 0;
@@ -67,7 +113,7 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
                     }
                     Some((private_memory, shared_memory, is_kernel))
                 }
-                Err(_) => None,
+                None => None,
             };
 
             let mut stat_string = String::new();

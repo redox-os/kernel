@@ -91,7 +91,7 @@ impl KernelScheme for EventScheme {
                         let chunk_wo = output_remain
                             .limit(size_of::<Event>())
                             .ok_or(Error::new(EFAULT))?;
-                        unsafe { chunk_wo.copy_from_slice(&nval_event)? };
+                        chunk_wo.copy_from_slice(&nval_event)?;
 
                         output_remain = output_remain
                             .advance(size_of::<Event>())

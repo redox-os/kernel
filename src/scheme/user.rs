@@ -23,7 +23,7 @@ use crate::{
             handle_notify_files, AddrSpace, AddrSpaceWrapper, BorrowedFmapSource, Grant,
             GrantFileRef, MmapMode, PageSpan, UnmapVec, DANGLING,
         },
-        unblock_context, wakeup_context, BorrowedHtBuf, ContextLock, PreemptGuardL1, Status,
+        try_stop_context, unblock_context, BorrowedHtBuf, ContextLock, Status,
     },
     event,
     memory::{Frame, Page, VirtualAddress, PAGE_SIZE},
@@ -42,7 +42,9 @@ use super::{CallerCtx, FileHandle, KernelScheme, OpenResult};
 pub struct UserInner {
     root_id: SchemeId,
     pub scheme_id: SchemeId,
+    /// should only be used for direct-switch hint
     context: Weak<ContextLock>,
+    addr_space: Weak<AddrSpaceWrapper>,
     todo: WaitQueue<Sqe>,
 
     // TODO: custom packed radix tree data structure
@@ -173,11 +175,17 @@ impl ParsedCqe {
 const DEF_ALLOW_DIRECT_SWITCH: bool = true;
 
 impl UserInner {
-    pub fn new(root_id: SchemeId, scheme_id: SchemeId, context: Weak<ContextLock>) -> UserInner {
+    pub fn new(
+        root_id: SchemeId,
+        scheme_id: SchemeId,
+        context: Weak<ContextLock>,
+        addr_space: Weak<AddrSpaceWrapper>,
+    ) -> UserInner {
         UserInner {
             root_id,
             scheme_id,
             context,
+            addr_space,
             todo: WaitQueue::new(),
             states: Mutex::new(Slab::with_capacity(32)),
         }
@@ -232,14 +240,15 @@ impl UserInner {
         allow_direct_switch: bool,
     ) -> Result<Response> {
         {
-            let current_context = context::current();
-            current_context
-                .write(token.token())
-                .block("UserInner::call");
+            let context = {
+                let mut current_context = context::current_mut();
+                current_context.block("UserInner::call");
+                Arc::downgrade(current_context.rwlock())
+            };
             {
                 let mut states = self.states.lock(token.token());
                 states[sqe.tag as usize] = State::Waiting {
-                    context: Arc::downgrade(&current_context),
+                    context,
                     fds,
                     canceling: false,
 
@@ -265,10 +274,10 @@ impl UserInner {
 
             {
                 let mut eintr_if_sigkill =
-                    |callee_responsible: &mut PageSpan, token: &mut LockToken<L1>| {
+                    |callee_responsible: &mut PageSpan, _token: &mut LockToken<L1>| {
                         // If SIGKILL was found without waiting for scheme, EINTR directly. In that
                         // case, data loss doesn't matter.
-                        if context::current().read(token.token()).being_sigkilled {
+                        if context::current_ref().rwlock().is_kill_requested() {
                             // Callee must deallocate memory, rather than the caller. This is less optimal
                             // for TLB, but we don't really have any other choice. The scheme must be able
                             // to access the borrowed memory until it has responded to the request.
@@ -305,8 +314,7 @@ impl UserInner {
 
                             maybe_eintr?;
 
-                            context::current()
-                                .write(token.token())
+                            context::current_mut()
                                 .block("UserInner::call (woken up after cancelation request)");
 
                             // We do not want to drop the lock before blocking
@@ -322,7 +330,6 @@ impl UserInner {
                             mut callee_responsible,
                         } => {
                             let maybe_eintr = eintr_if_sigkill(&mut callee_responsible, &mut token);
-                            let current_context = context::current();
 
                             *o = State::Waiting {
                                 // Currently we treat all spurious wakeups to have the same behavior
@@ -338,12 +345,6 @@ impl UserInner {
                             };
 
                             maybe_eintr?;
-
-                            // We do not want to preempt between sending the
-                            // cancellation and blocking again where we might
-                            // miss a wakeup.
-                            let mut preempt = PreemptGuardL1::new(&current_context, &mut token);
-                            let token = preempt.token();
 
                             self.todo.send_locked(
                                 Sqe {
@@ -371,9 +372,7 @@ impl UserInner {
                             // already processed the request, we will receive
                             // the actual response next and woken up again.
                             // State will be State::Responded then.
-                            context::current()
-                                .write(token.token())
-                                .block("UserInner::call (spurious wakeup)");
+                            context::current_mut().block("UserInner::call (spurious wakeup)");
                             drop(states);
                         }
 
@@ -401,24 +400,16 @@ impl UserInner {
         buf: UserSlice<READ, WRITE>,
         token: &mut CleanLockToken,
     ) -> Result<CaptureGuard<READ, WRITE>> {
-        UserInner::capture_inner(&self.context, buf, token)
+        UserInner::capture_inner(&self.addr_space, buf, token)
     }
     fn copy_and_capture_tail(
         &self,
         buf: &[u8],
         token: &mut CleanLockToken,
     ) -> Result<CaptureGuard<false, false>> {
-        let dst_addr_space = {
-            Arc::clone(
-                self.context
-                    .upgrade()
-                    .ok_or(Error::new(ENODEV))?
-                    .read(token.token())
-                    .addr_space()?,
-            )
-        };
+        let dst_addr_space = self.addr_space.upgrade().ok_or(Error::new(ENODEV))?;
 
-        let mut tail = BorrowedHtBuf::tail_locked(token.downgrade())?;
+        let mut tail = BorrowedHtBuf::tail_locked()?;
         let tail_frame = tail.frame();
         if buf.len() > tail.buf().len() {
             return Err(Error::new(EINVAL));
@@ -466,14 +457,11 @@ impl UserInner {
         })
     }
 
-    // TODO: Use an address space Arc over a context Arc. While contexts which share address spaces
-    // still can access borrowed scheme pages, it would both be cleaner and would handle the case
-    // where the initial context is closed.
     /// Capture a buffer owned by userspace, mapping it contiguously onto scheme memory.
     // TODO: Hypothetical accept_head_leak, accept_tail_leak options might be useful for
     // libc-controlled buffer pools.
     fn capture_inner<const READ: bool, const WRITE: bool>(
-        context_weak: &Weak<ContextLock>,
+        addr_space_weak: &Weak<AddrSpaceWrapper>,
         user_buf: UserSlice<READ, WRITE>,
         token: &mut CleanLockToken,
     ) -> Result<CaptureGuard<READ, WRITE>> {
@@ -507,19 +495,7 @@ impl UserInner {
         }
 
         let cur_space_lock = AddrSpace::current()?;
-        let dst_space_lock = {
-            match context_weak.upgrade() {
-                Some(ctx) => {
-                    if context::is_current(&ctx) {
-                        // Will bail below this code
-                        Arc::clone(&cur_space_lock)
-                    } else {
-                        Arc::clone(ctx.read(token.token()).addr_space()?)
-                    }
-                }
-                None => return Err(Error::new(ESRCH)),
-            }
-        };
+        let dst_space_lock = addr_space_weak.upgrade().ok_or(Error::new(ESRCH))?;
 
         if Arc::ptr_eq(&dst_space_lock, &cur_space_lock) {
             // Same address space, no need to remap anything!
@@ -558,7 +534,7 @@ impl UserInner {
 
         let head_buf_opt = if !head_part_of_buf.is_empty() {
             // FIXME: Signal context can probably recursively use head/tail.
-            let mut array = BorrowedHtBuf::head_locked(token.downgrade())?;
+            let mut array = BorrowedHtBuf::head_locked()?;
             if READ {
                 array.buf_mut()[..offset].fill(0_u8);
                 array.buf_mut()[offset + head_len..].fill(0_u8);
@@ -577,7 +553,7 @@ impl UserInner {
 
         let tail_buf_opt = if !tail_part_of_buf.is_empty() {
             // FIXME: Signal context can probably recursively use head/tail.
-            let mut array = BorrowedHtBuf::tail_locked(token.downgrade())?;
+            let mut array = BorrowedHtBuf::tail_locked()?;
 
             if READ {
                 let (to_copy, to_zero) = array.buf_mut().split_at_mut(tail_size);
@@ -767,7 +743,7 @@ impl UserInner {
         let tag = self.next_id(token)?;
         {
             let mut states = self.states.lock(token.token());
-            states[tag as usize] = State::Fmap(Arc::downgrade(&context::current()));
+            states[tag as usize] = State::Fmap(Arc::downgrade(context::current_ref().rwlock()));
         }
 
         self.todo.send(
@@ -778,10 +754,10 @@ impl UserInner {
                 args: {
                     let mut args =
                         [id as u64, flags.bits() as u64, required_page_count as u64].args();
-                    args[5] = uid_gid_hack_merge(current_uid_gid(token));
+                    args[5] = uid_gid_hack_merge(current_uid_gid());
                     args
                 },
-                caller: { context::current().read(token.token()).pid as u64 },
+                caller: { context::current_ref().pid as u64 },
                 ..Default::default()
             },
             token,
@@ -802,10 +778,8 @@ impl UserInner {
                 tag,
                 Response::Fd({
                     {
-                        let current_lock = context::current();
-                        let mut current = current_lock.read(token.token());
-                        let (context, mut token) = current.token_split();
-                        context.remove_file(FileHandle::from(fd), &mut token)
+                        context::current_ref()
+                            .remove_file(FileHandle::from(fd), &mut token.downgrade())
                     }
                     .ok_or(Error::new(EINVAL))?
                     .description
@@ -838,13 +812,10 @@ impl UserInner {
                 };
 
                 // FIXME: Description can leak if there is no additional file table space.
-                let current_lock = context::current();
-                let mut current = current_lock.read(token.token());
-                let (context, mut token) = current.token_split();
-                context.insert_file(
+                context::current_ref().insert_file(
                     FileHandle::from(dst_fd_or_ptr),
                     FileDescriptor { description },
-                    &mut token,
+                    &mut token.downgrade(),
                 );
             }
             ParsedCqe::ProvideMmap {
@@ -894,29 +865,23 @@ impl UserInner {
 
                 let context_lock = context.upgrade().ok_or(Error::new(ESRCH))?;
 
-                let mut lock_token = token.token();
-                let mut wake = (false, None);
                 let (frame, _) = AddrSpace::current()?
-                    .acquire_read(lock_token.downgrade())
+                    .acquire_read(token.downgrade())
                     .table
                     .utable
                     .translate(base_addr)
                     .ok_or(Error::new(EFAULT))?;
 
-                {
-                    let mut context = context_lock.write(token.token());
+                try_stop_context(&context_lock, token, |context, _| {
                     if let Status::HardBlocked {
                         reason: HardBlockedReason::AwaitingMmap { .. },
                     } = context.status
                     {
                         context.status = Status::Runnable;
-                        wake = (true, context.cpu_id);
                     }
                     context.fmap_ret = Some(Frame::containing(frame));
-                }
-                if wake.0 {
-                    wakeup_context(&context_lock, wake.1, &mut token.downgrade());
-                }
+                    Ok(())
+                })?;
             }
             ParsedCqe::TriggerFevent { number, flags } => {
                 event::trigger(self.scheme_id, number, flags, token)
@@ -1046,23 +1011,13 @@ impl UserInner {
             return Err(Error::new(EINVAL));
         }
 
-        let src_address_space = {
-            Arc::clone(
-                self.context
-                    .upgrade()
-                    .ok_or(Error::new(ENODEV))?
-                    .read(token.token())
-                    .addr_space()?,
-            )
-        };
+        let src_address_space = self.addr_space.upgrade().ok_or(Error::new(ENODEV))?;
         if Arc::ptr_eq(&src_address_space, &dst_addr_space) {
             return Err(Error::new(EBUSY));
         }
 
         let (ctx, desc) = {
-            let current_lock = context::current();
-            let mut current = current_lock.read(token.token());
-            let (context, mut token) = current.token_split();
+            let context = context::current_ref();
             let mut files = context.files.read(token.token());
             let (files, mut token) = files.token_split();
             let desc = files.find_by_scheme(self.scheme_id, file, &mut token)?;
@@ -1310,12 +1265,8 @@ impl<const READ: bool, const WRITE: bool> CaptureGuard<READ, WRITE> {
                 addrsp.into_drop(token);
             }
         }
-        if let Some(src) = self.head.src.take() {
-            src.into_drop(token);
-        }
-        if let Some(src) = self.tail.src.take() {
-            src.into_drop(token);
-        }
+        drop(self.head.src.take());
+        drop(self.tail.src.take());
         res
     }
     fn release_inner(&mut self, token: &mut CleanLockToken) -> Result<()> {
@@ -1392,10 +1343,8 @@ impl UserScheme {
         allow_direct_switch: bool,
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        let inner = self.inner.clone();
-
-        let mut address = inner.capture_user(slice, token)?;
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let mut address = self.inner.capture_user(slice, token)?;
+        let ctx = { context::current_ref().caller_ctx() };
 
         let mut sqe_flags = SqeFlags::empty();
         let mut last_arg = 0;
@@ -1409,7 +1358,7 @@ impl UserScheme {
         let mut sqe = Sqe {
             opcode: opcode as u8,
             sqe_flags,
-            tag: inner.next_id(token)?,
+            tag: self.inner.next_id(token)?,
             caller: ctx.pid as u64,
             args: {
                 let mut args = [fds[0] as u64, address.base() as u64, address.len() as u64].args();
@@ -1429,7 +1378,10 @@ impl UserScheme {
             dst[..len].copy_from_slice(&metadata[..len]);
         }
 
-        match inner.call_inner(Vec::new(), sqe, address.span(), token, allow_direct_switch) {
+        match self
+            .inner
+            .call_inner(Vec::new(), sqe, address.span(), token, allow_direct_switch)
+        {
             Ok(Response::Regular(res, _, notify_on_detach)) => {
                 address.release(token)?;
                 on_response(notify_on_detach, token);
@@ -1484,7 +1436,7 @@ impl KernelScheme for UserScheme {
     }
 
     fn fsize(&self, file: usize, token: &mut CleanLockToken) -> Result<u64> {
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
         self.inner
             .call(
                 ctx,
@@ -1501,14 +1453,13 @@ impl KernelScheme for UserScheme {
 
     fn fchown(&self, file: usize, uid: u32, gid: u32, token: &mut CleanLockToken) -> Result<()> {
         {
-            let ctx = context::current();
-            let cx = &ctx.read(token.token());
+            let cx = context::current_ref();
             if cx.euid != 0 && (uid != cx.euid || gid != cx.egid) {
                 return Err(Error::new(EPERM));
             }
         }
 
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
         self.inner
             .call(
                 ctx,
@@ -1530,7 +1481,7 @@ impl KernelScheme for UserScheme {
         arg: usize,
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
         self.inner
             .call(
                 ctx,
@@ -1550,7 +1501,7 @@ impl KernelScheme for UserScheme {
         flags: EventFlags,
         token: &mut CleanLockToken,
     ) -> Result<EventFlags> {
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
         self.inner
             .call(
                 ctx,
@@ -1566,7 +1517,7 @@ impl KernelScheme for UserScheme {
     }
 
     fn fsync(&self, file: usize, token: &mut CleanLockToken) -> Result<()> {
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
         self.inner
             .call(
                 ctx,
@@ -1604,7 +1555,7 @@ impl KernelScheme for UserScheme {
     }
 
     fn detach(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
         self.inner.todo.send(
             Sqe {
                 opcode: Opcode::Detach as u8,
@@ -1631,9 +1582,8 @@ impl KernelScheme for UserScheme {
         ctx: CallerCtx,
         token: &mut CleanLockToken,
     ) -> Result<OpenResult> {
-        let inner = self.inner.clone();
-        let mut address = inner.capture_user(buf, token)?;
-        let result = inner.call(
+        let mut address = self.inner.capture_user(buf, token)?;
+        let result = self.inner.call(
             ctx,
             Vec::new(),
             Opcode::Dup,
@@ -1658,7 +1608,7 @@ impl KernelScheme for UserScheme {
         }
     }
     fn kfpath(&self, file: usize, buf: UserSliceWo, token: &mut CleanLockToken) -> Result<usize> {
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
         let mut address = self.inner.capture_user(buf, token)?;
         let result = self
             .inner
@@ -1685,7 +1635,7 @@ impl KernelScheme for UserScheme {
         _stored_flags: u32,
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
 
         let mut address = self.inner.capture_user(buf, token)?;
         let result = self
@@ -1720,7 +1670,7 @@ impl KernelScheme for UserScheme {
         _stored_flags: u32,
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
 
         let mut address = self.inner.capture_user(buf, token)?;
         let result = self
@@ -1759,7 +1709,7 @@ impl KernelScheme for UserScheme {
         Err(Error::new(EBADFD))
     }
     fn kfstat(&self, file: usize, stat: UserSliceWo, token: &mut CleanLockToken) -> Result<()> {
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
         let mut address = self.inner.capture_user(stat, token)?;
         let result = self
             .inner
@@ -1806,10 +1756,8 @@ impl KernelScheme for UserScheme {
         flags: MunmapFlags,
         token: &mut CleanLockToken,
     ) -> Result<()> {
-        let inner = self.inner.clone();
-
-        let ctx = { context::current().read(token.token()).caller_ctx() };
-        let res = inner.call(
+        let ctx = { context::current_ref().caller_ctx() };
+        let res = self.inner.call(
             ctx,
             Vec::new(),
             Opcode::Munmap,
@@ -1906,16 +1854,14 @@ impl KernelScheme for UserScheme {
         metadata: &[u64],
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        let inner = self.inner.clone();
-
         let mut sendfd_flags = SendFdFlags::empty();
         if flags.contains(CallFlags::FD_EXCLUSIVE) {
             sendfd_flags |= SendFdFlags::EXCLUSIVE;
         }
 
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
         let len = descs.len();
-        inner
+        self.inner
             .call(
                 ctx,
                 descs,
@@ -1940,7 +1886,6 @@ impl KernelScheme for UserScheme {
         metadata: &[u64],
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        let inner = self.inner.clone();
         if !payload.len().is_multiple_of(size_of::<usize>()) {
             return Err(Error::new(EINVAL));
         }
@@ -1949,9 +1894,9 @@ impl KernelScheme for UserScheme {
         if flags.contains(CallFlags::FD_UPPER) {
             recvfd_flags |= RecvFdFlags::UPPER_TBL;
         }
-        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let ctx = { context::current_ref().caller_ctx() };
         let len = payload.len() / size_of::<usize>();
-        let res = inner.call(
+        let res = self.inner.call(
             ctx,
             Vec::new(),
             Opcode::Recvfd,
@@ -2029,8 +1974,7 @@ impl<const N: usize> Args for [usize; N] {
 fn uid_gid_hack_merge([uid, gid]: [u32; 2]) -> u64 {
     u64::from(uid) | (u64::from(gid) << 32)
 }
-fn current_uid_gid(token: &mut CleanLockToken) -> [u32; 2] {
-    let ctx = context::current();
-    let p = &ctx.read(token.token());
+fn current_uid_gid() -> [u32; 2] {
+    let p = context::current_ref();
     [p.euid, p.egid]
 }
