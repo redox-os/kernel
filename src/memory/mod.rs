@@ -1427,12 +1427,13 @@ pub fn page_fault_handler(
                 Ok(()) => return Ok(()),
                 Err(PfError::Oom) => {
                     let Some(ctx_lock) = find_newest_killable_context(&mut token) else {
-                        todo!("No more context to kill");
+                        error!("OUT OF MEMORY! No more context to kill");
+                        break;
                     };
                     let mut ctx_guard = ctx_lock.write(token.token());
                     error!(
-                        "OUT OF MEMORY! Killing PID {} {:?}",
-                        ctx_guard.pid, ctx_guard.name
+                        "OUT OF MEMORY! Killing PID {} ctx id {} {:?}",
+                        ctx_guard.pid, ctx_guard.debug_id, ctx_guard.name
                     );
                     if context::is_current(&ctx_lock) {
                         drop(ctx_guard);
@@ -1462,12 +1463,16 @@ pub fn page_fault_handler(
 fn find_newest_killable_context(token: &mut CleanLockToken) -> Option<Arc<ContextLock>> {
     let mut newest_ctx = None;
     let mut newest_pid = 0;
+    let cpu_id = Some(crate::cpu_id());
     {
         let mut contexts_guard = context::contexts(token.downgrade());
         let (contexts_guard, mut token_lock) = contexts_guard.token_split();
         for ctx_lock in contexts_guard.iter() {
             let ctx_guard = ctx_lock.read(token_lock.token());
-            if ctx_guard.being_sigkilled || ctx_guard.euid == 0 {
+            if ctx_guard.being_sigkilled
+                || (ctx_guard.running && ctx_guard.cpu_id != cpu_id)
+                || ctx_guard.euid == 0
+            {
                 continue;
             }
             if ctx_guard.pid > newest_pid {
