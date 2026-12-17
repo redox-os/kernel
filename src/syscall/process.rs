@@ -78,16 +78,6 @@ pub fn exit_context(
             token,
         );
     }
-    {
-        let context_ref = ContextRef(context_lock);
-        if !context::contexts_mut(token.downgrade()).remove(&context_ref) {
-            #[cfg(feature = "drop_panic")]
-            {
-                panic!("This context is not in the cpu")
-            }
-        }
-        drop(context_ref);
-    }
     drop(close_files);
 }
 
