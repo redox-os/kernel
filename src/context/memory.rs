@@ -27,7 +27,7 @@ use crate::{
     percpu::PercpuBlock,
     scheme::KernelSchemes,
     sync::{
-        CleanLockToken, LockToken, RwLock, RwLockReadGuard, RwLockUpgradableGuard,
+        CleanLockToken, LockToken, Lower, RwLock, RwLockReadGuard, RwLockUpgradableGuard,
         RwLockWriteGuard, L4, L5,
     },
 };
@@ -126,24 +126,21 @@ impl AddrSpaceWrapper {
             used_by: LogicalCpuSet::empty(),
         }))
     }
+    #[cfg_attr(feature = "busy_panic", track_caller)]
     pub fn acquire_read<'a>(
         &'a self,
         lock_token: LockToken<'a, L4>,
     ) -> RwLockReadGuard<'a, L5, AddrSpace> {
         self.inner.read(lock_token)
     }
-    pub fn acquire_upgradeable_read<'a>(
-        &'a self,
-        lock_token: LockToken<'a, L4>,
-    ) -> RwLockUpgradableGuard<'a, L5, AddrSpace> {
-        self.inner.upgradeable_read(lock_token)
-    }
+    #[cfg_attr(feature = "busy_panic", track_caller)]
     pub fn acquire_write<'a>(
         &'a self,
         lock_token: LockToken<'a, L4>,
     ) -> RwLockWriteGuard<'a, L5, AddrSpace> {
         self.inner.write(lock_token)
     }
+    #[cfg_attr(feature = "busy_panic", track_caller)]
     pub fn acquire_two_write<'a, 'b>(
         self: &'a Arc<Self>,
         other: &'b Arc<Self>,
@@ -172,6 +169,13 @@ impl AddrSpaceWrapper {
     }
     pub fn into_drop(self, token: &mut CleanLockToken) {
         self.inner.into_inner().into_drop(token);
+    }
+    pub fn is_eq(prev_addrsp: Option<&Arc<Self>>, next_addrsp: Option<&Arc<Self>>) -> bool {
+        match (prev_addrsp, next_addrsp) {
+            (Some(p), Some(n)) => Arc::ptr_eq(p, n),
+            (None, None) => true,
+            _ => false,
+        }
     }
 }
 
@@ -860,19 +864,38 @@ impl AddrSpace {
 
 pub struct AddrSpaceSwitchReadGuard {
     pub lock: RwLockReadGuard<'static, L5, AddrSpace>,
+    pub arc: Arc<AddrSpaceWrapper>,
 }
 
 impl AddrSpaceSwitchReadGuard {
-    /// # Safety
-    ///
-    /// Erases the lifetime so unsafe for obvious reasons.
-    pub unsafe fn new(guard: RwLockReadGuard<'_, L5, AddrSpace>) -> Self {
-        Self {
-            // extend lifetime
-            lock: unsafe {
-                core::mem::transmute::<RwLockReadGuard<'_, _, _>, RwLockReadGuard<'_, _, _>>(guard)
-            },
-        }
+    #[inline]
+    unsafe fn erase_lifetime(
+        guard: RwLockReadGuard<'_, L5, AddrSpace>,
+    ) -> RwLockReadGuard<'static, L5, AddrSpace> {
+        // SAFETY: we erase the lifetime of the guard, but caller keep it alive as long as it hold the arc.
+        unsafe { core::mem::transmute(guard) }
+    }
+    #[cfg_attr(feature = "busy_panic", track_caller)]
+    pub fn try_read<'a, LP: Lower<L5> + 'a>(
+        arc: Arc<AddrSpaceWrapper>,
+        mut token: LockToken<'a, LP>,
+    ) -> Option<Self> {
+        let guard = arc.inner.try_read(token)?;
+        let lock = unsafe { Self::erase_lifetime(guard) };
+        Some(Self { lock, arc })
+    }
+    #[cfg_attr(feature = "busy_panic", track_caller)]
+    pub fn read<'a, LP: Lower<L5> + 'a>(
+        arc: Arc<AddrSpaceWrapper>,
+        token: LockToken<'a, LP>,
+    ) -> Self {
+        let guard = arc.inner.read(token);
+        let lock = unsafe { Self::erase_lifetime(guard) };
+        Self { lock, arc }
+    }
+    pub fn into_rwlock(self) -> Arc<AddrSpaceWrapper> {
+        drop(self.lock);
+        self.arc
     }
 }
 impl Deref for AddrSpaceSwitchReadGuard {
