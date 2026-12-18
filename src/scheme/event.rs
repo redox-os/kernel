@@ -81,10 +81,24 @@ impl KernelScheme for EventScheme {
 
                 match queue.write(&[event], token) {
                     Ok(_) => {}
-                    Err(e) if e.errno == EBADF => {
+                    Err(e) => {
+                        let flags = match e.errno {
+                            EBADF => EventFlags::EVENT_NVAL,
+                            ENODEV => EventFlags::EVENT_HUP,
+                            EPERM if event.flags.is_empty() => continue,
+                            EPERM => {
+                                let ev = event.flags
+                                    & (EventFlags::EVENT_READ | EventFlags::EVENT_WRITE);
+                                if ev.is_empty() {
+                                    continue;
+                                }
+                                ev
+                            }
+                            _ => return Err(e),
+                        };
                         let nval_event = Event {
                             id: event.id,
-                            flags: EventFlags::EVENT_NVAL,
+                            flags,
                             data: event.data,
                         };
 
@@ -98,7 +112,6 @@ impl KernelScheme for EventScheme {
                             .ok_or(Error::new(EFAULT))?;
                         nval_count += 1;
                     }
-                    Err(e) => return Err(e),
                 }
             }
         }
