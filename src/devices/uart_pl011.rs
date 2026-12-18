@@ -155,9 +155,8 @@ impl SerialPort {
 
         //Enable FIFO
         if self.fifo_size > 1 {
-            let mut flags = UartLcrhFlags::from_bits_truncate(self.read_reg(self.line_ctrl_reg));
-            flags |= UartLcrhFlags::FEN;
-            self.write_reg(self.line_ctrl_reg, flags.bits());
+            let line_ctrl = self.read_reg(self.line_ctrl_reg);
+            self.write_reg(self.line_ctrl_reg, line_ctrl | UartLcrhFlags::FEN.bits());
         }
 
         // Enable RX, TX, UART
