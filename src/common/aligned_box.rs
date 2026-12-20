@@ -52,14 +52,19 @@ impl<T, const ALIGN: usize> AlignedBox<T, ALIGN> {
     }
 }
 impl<T, const ALIGN: usize> AlignedBox<[T], ALIGN> {
-    #[cfg(not(test))]
     #[inline]
     pub fn try_zeroed_slice(len: usize) -> Result<Self, Enomem>
     where
         T: ValidForZero,
     {
         Ok(unsafe {
-            let ptr = crate::ALLOCATOR.alloc_zeroed(layout_upgrade_align(
+            #[cfg(not(test))]
+            let alloc = &crate::ALLOCATOR;
+
+            #[cfg(test)]
+            let alloc = &std::alloc::System;
+
+            let ptr = alloc.alloc_zeroed(layout_upgrade_align(
                 Layout::array::<T>(len).unwrap(),
                 ALIGN,
             ));
@@ -69,16 +74,6 @@ impl<T, const ALIGN: usize> AlignedBox<[T], ALIGN> {
             Self {
                 inner: core::ptr::slice_from_raw_parts_mut(ptr.cast(), len),
             }
-        })
-    }
-    #[cfg(test)]
-    pub fn try_zeroed_slice(len: usize) -> Result<Self, Enomem>
-    where
-        T: ValidForZero,
-    {
-        let boxed: &mut [T] = Box::leak(Vec::with_capacity(len).into_boxed_slice());
-        Ok(Self {
-            inner: core::ptr::slice_from_raw_parts_mut(core::ptr::from_mut(boxed).cast(), len),
         })
     }
 }
