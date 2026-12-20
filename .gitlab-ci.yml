@@ -104,6 +104,14 @@ x86_64:clippy:
   variables:
     ARCH: "x86_64"
 
+x86_64:test:
+  stage: build
+  needs: [x86_64]
+  script:
+  - redoxer test
+  variables:
+    ARCH: "x86_64"
+
 x86_64:profiling:
   stage: build
   needs: [x86_64]
