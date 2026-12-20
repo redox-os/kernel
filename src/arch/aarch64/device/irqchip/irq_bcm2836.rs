@@ -24,7 +24,10 @@ const LOCAL_GPU_ROUTING: u32 = 0x00C;
 const LOCAL_TIMER_INT_CONTROL0: u32 = 0x040;
 const LOCAL_IRQ_PENDING: u32 = 0x060;
 
-const LOCAL_IRQ_CNTPNSIRQ: u32 = 0x1;
+// Local interrupt IDs 0..3 are the architected timer sources; each has
+// a matching IRQ-enable bit in the per-CPU timer control register.
+const LOCAL_IRQ_CNTPSIRQ: u32 = 0;
+const LOCAL_IRQ_CNTVIRQ: u32 = 3;
 const LOCAL_IRQ_GPU_FAST: u32 = 0x8;
 const LOCAL_IRQ_PMU_FAST: u32 = 0x9;
 const LOCAL_IRQ_LAST: u32 = LOCAL_IRQ_PMU_FAST;
@@ -185,12 +188,12 @@ impl InterruptController for Bcm2836ArmInterruptController {
     fn irq_enable(&mut self, irq_num: u32) {
         debug!("bcm2836 enable {}", irq_num);
         match irq_num {
-            LOCAL_IRQ_CNTPNSIRQ => unsafe {
+            LOCAL_IRQ_CNTPSIRQ..=LOCAL_IRQ_CNTVIRQ => unsafe {
                 let cpuid: usize;
                 asm!("mrs {}, mpidr_el1", out(reg) cpuid);
                 let cpu = cpuid as u32 & 0x3;
                 let mut reg_val = self.read(LOCAL_TIMER_INT_CONTROL0 + 4 * cpu);
-                reg_val |= 0x2;
+                reg_val |= 1 << irq_num;
                 self.write(LOCAL_TIMER_INT_CONTROL0 + 4 * cpu, reg_val);
             },
             LOCAL_IRQ_GPU_FAST => {
@@ -204,12 +207,12 @@ impl InterruptController for Bcm2836ArmInterruptController {
 
     fn irq_disable(&mut self, irq_num: u32) {
         match irq_num {
-            LOCAL_IRQ_CNTPNSIRQ => unsafe {
+            LOCAL_IRQ_CNTPSIRQ..=LOCAL_IRQ_CNTVIRQ => unsafe {
                 let cpuid: usize;
                 asm!("mrs {}, mpidr_el1", out(reg) cpuid);
                 let cpu = cpuid as u32 & 0x3;
                 let mut reg_val = self.read(LOCAL_TIMER_INT_CONTROL0 + 4 * cpu);
-                reg_val &= !0x2;
+                reg_val &= !(1 << irq_num);
                 self.write(LOCAL_TIMER_INT_CONTROL0 + 4 * cpu, reg_val);
             },
             LOCAL_IRQ_GPU_FAST => {
