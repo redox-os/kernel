@@ -457,6 +457,11 @@ impl Context {
                 .cast()
         })
     }
+    /// Check if any signal is currently pending.
+    pub fn is_interrupted(&self) -> bool {
+        self.sigcontrol()
+            .is_some_and(|(control, pctl, _)| control.currently_pending_unblocked(pctl) != 0)
+    }
     pub fn sigcontrol(&self) -> Option<(&Sigcontrol, &SigProcControl, &SignalState)> {
         let (for_thread, for_proc) = Self::sigcontrol_raw(self.sig.as_ref()?);
         Some((for_thread, for_proc, self.sig.as_ref()?))
