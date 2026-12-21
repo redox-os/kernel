@@ -8,11 +8,11 @@ use crate::{
     context::{
         context::SyscallFrame,
         file::{FileDescription, FileDescriptor, InternalFlags, KernelSchemeRef},
-        memory::{AddrSpace, Grant, PageSpan},
+        memory::{AddrSpace, AddrSpaceWrapper, Grant, PageSpan},
         ContextRef,
     },
     event,
-    sync::{CleanLockToken, RwLock},
+    sync::{CleanLockToken, RwLock, RwLockWriteGuard},
     syscall::flag::{EventFlags, O_CREAT, O_RDWR},
 };
 
@@ -35,29 +35,34 @@ use super::usercopy::UserSliceWo;
 ///
 pub fn exit_this_context(excp: Option<syscall::Exception>, token: &mut CleanLockToken) -> ! {
     let context_lock = Arc::clone(&*context::current());
-    exit_context(excp, token, context_lock);
+    let context_files = { exit_context_pre(&mut context_lock.write(token.token())) };
+    exit_context(excp, context_lock, context_files, token);
     context::switch(token);
     unreachable!();
 }
 
+/// Prepare the context for exiting. The context address space is taken out so
+/// it will never switch to userspace while [`exit_context`] close fds later.
+pub fn exit_context_pre(
+    context: &mut RwLockWriteGuard<'_, crate::sync::L4, context::Context>,
+) -> (Option<AddrSpaceWrapper>, FdTbl) {
+    let (context, token) = context.token_split();
+    let close_files = Arc::try_unwrap(mem::take(&mut context.files))
+        .map_or_else(|_| FdTbl::new(), RwLock::into_inner);
+    let addrspace_opt = context
+        .set_addr_space(None)
+        .and_then(|a| Arc::try_unwrap(a).ok());
+    drop(mem::replace(&mut context.syscall_head, SyscallFrame::Dummy));
+    drop(mem::replace(&mut context.syscall_tail, SyscallFrame::Dummy));
+    (addrspace_opt, close_files)
+}
+
 pub fn exit_context(
     excp: Option<syscall::Exception>,
-    token: &mut CleanLockToken,
     context_lock: Arc<RwLock<crate::sync::L4, context::Context>>,
+    (addrspace_opt, mut close_files): (Option<AddrSpaceWrapper>, FdTbl),
+    token: &mut CleanLockToken,
 ) {
-    let (addrspace_opt, mut close_files) = {
-        let mut context = context_lock.write(token.token());
-        let (context, token) = context.token_split();
-        let close_files = Arc::try_unwrap(mem::take(&mut context.files))
-            .map_or_else(|_| FdTbl::new(), RwLock::into_inner);
-        let addrspace_opt = context
-            .set_addr_space(None)
-            .and_then(|a| Arc::try_unwrap(a).ok());
-        drop(mem::replace(&mut context.syscall_head, SyscallFrame::Dummy));
-        drop(mem::replace(&mut context.syscall_tail, SyscallFrame::Dummy));
-        (addrspace_opt, close_files)
-    };
-
     // Files must be closed while context is valid so that messages can be passed
     close_files.force_close_all(token);
     if let Some(addrspace) = addrspace_opt {
