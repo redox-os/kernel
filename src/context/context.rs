@@ -27,7 +27,10 @@ use crate::{
     syscall::usercopy::UserSliceRw,
 };
 
-use crate::syscall::error::{Error, Result, EAGAIN, EBADF, EEXIST, EINVAL, EMFILE, ENOMEM, ESRCH};
+use crate::{
+    context::memory::AddrSpaceSwitchReadGuard,
+    syscall::error::{Error, Result, EAGAIN, EBADF, EEXIST, EINVAL, EMFILE, ENOMEM, ESRCH},
+};
 
 use super::{
     empty_cr3,
@@ -373,58 +376,28 @@ impl Context {
     pub fn is_current_context(&self) -> bool {
         self.running && self.cpu_id == Some(crate::cpu_id())
     }
-
+    #[inline]
     pub fn addr_space(&self) -> Result<&Arc<AddrSpaceWrapper>> {
         self.addr_space.as_ref().ok_or(Error::new(ESRCH))
     }
     pub fn set_addr_space(
         &mut self,
-        addr_space: Option<Arc<AddrSpaceWrapper>>,
-        token: LockToken<L4>,
+        addr_space: Option<(Arc<AddrSpaceWrapper>, LockToken<L4>)>,
     ) -> Option<Arc<AddrSpaceWrapper>> {
-        if let (Some(old), Some(new)) = (&self.addr_space, &addr_space)
-            && Arc::ptr_eq(old, new)
-        {
-            return addr_space;
-        };
+        let addr_space = if self.is_current_context() {
+            let new_guard =
+                addr_space.map(|(new, token)| AddrSpaceSwitchReadGuard::read(new, token));
+            let addr_space = new_guard.as_ref().map(|g| g.arc.clone());
 
-        if self.is_current_context() {
-            // TODO: Share more code with context::arch::switch_to.
-            let this_percpu = PercpuBlock::current();
-
-            if let Some(ref prev_addrsp) = self.addr_space {
-                assert!(Arc::ptr_eq(
-                    this_percpu.current_addrsp.borrow().as_ref().unwrap(),
-                    prev_addrsp
-                ));
-
-                // See [`crate::percpu::switch_arch_hook`].
-                prev_addrsp.used_by.atomic_clear(this_percpu.cpu_id);
-
-                core::sync::atomic::fence(Ordering::SeqCst);
-                this_percpu.maybe_handle_tlb_shootdown();
+            unsafe {
+                PercpuBlock::current().switch_addr_space(self.addr_space.as_ref(), new_guard);
             }
 
-            let _old_addrsp = mem::replace(
-                &mut *this_percpu.current_addrsp.borrow_mut(),
-                addr_space.clone(),
-            );
-
-            match addr_space {
-                Some(ref new) => {
-                    new.used_by.atomic_set(this_percpu.cpu_id);
-                    let new_addrsp = new.acquire_read(token);
-                    unsafe {
-                        new_addrsp.table.utable.make_current();
-                    }
-                }
-                _ => unsafe {
-                    crate::memory::RmmA::set_table(rmm::TableKind::User, empty_cr3());
-                },
-            }
+            addr_space
         } else {
             assert!(!self.running);
-        }
+            addr_space.map(|(addr, _)| addr)
+        };
 
         core::mem::replace(&mut self.addr_space, addr_space)
     }
