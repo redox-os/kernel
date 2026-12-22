@@ -744,7 +744,6 @@ impl UserInner {
         // If O_NONBLOCK is used, do not block
         let nonblock = flags & O_NONBLOCK as u32 != 0;
 
-        let mut already_waited = false;
         loop {
             {
                 let mut states = self.states.lock(token.token());
@@ -780,12 +779,18 @@ impl UserInner {
                 if nonblock {
                     return Err(Error::new(EAGAIN));
                 }
-                if already_waited {
-                    return Err(Error::new(EINTR));
-                }
-                states.is_waiting = true;
                 let context_lock = context::current();
                 let mut context = context_lock.write(inner_token.token());
+
+                // TODO: not obvious whether signal interruption should be handled here, since it
+                // does add some overhead and may not be that useful for schemes in practice?
+                if let Some((tctl, pctl, _)) = context.sigcontrol()
+                    && tctl.currently_pending_unblocked(pctl) != 0
+                {
+                    return Err(Error::new(EINTR));
+                }
+
+                states.is_waiting = true;
 
                 context.block("UserInner::read");
             }
