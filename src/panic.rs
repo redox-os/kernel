@@ -21,7 +21,7 @@ use crate::{
     },
     context, cpu_id,
     memory::KernelMapper,
-    sync::CleanLockToken,
+    sync::{CleanLockToken, LockToken, L3},
     syscall::{self, usercopy::UserSliceRo},
 };
 
@@ -57,13 +57,16 @@ fn panic_handler_inner(info: &PanicInfo) -> ! {
     {
         // This could deadlock, but at this point we are going to halt anyways
         let mut token = unsafe { CleanLockToken::new() };
-        let context = context_lock.read(token.token());
-        println!("NAME: {}, DEBUG ID: {}", context.name, context.debug_id);
+        let (name, debug_id, current_syscall) = {
+            let context = context_lock.read(token.token());
+            (context.name, context.debug_id, context.current_syscall())
+        };
+        println!("NAME: {}, DEBUG ID: {}", name, debug_id);
 
-        if let Some([a, b, c, d, e, f, g]) = context.current_syscall() {
+        if let Some([a, b, c, d, e, f, g]) = current_syscall {
             println!(
                 "SYSCALL: {}",
-                syscall::debug::format_call(a, b, c, d, e, f, g)
+                syscall::debug::format_call(a, b, c, d, e, f, g, &mut token.downgrade())
             );
         }
     }
@@ -157,7 +160,7 @@ pub unsafe fn stack_trace() {
 
 /// Get a user stack trace
 #[inline(never)]
-pub unsafe fn user_stack_trace(stack: &InterruptStack) {
+pub unsafe fn user_stack_trace(stack: &InterruptStack, token: &mut LockToken<L3>) {
     let mut fp = stack.frame_pointer();
     let sp = stack.stack_pointer();
 
@@ -174,7 +177,8 @@ pub unsafe fn user_stack_trace(stack: &InterruptStack) {
             break;
         }
         let rip_addr = fp + size_of::<usize>();
-        let rip = match UserSliceRo::new(rip_addr, size_of::<usize>()).and_then(|x| x.read_usize())
+        let rip = match UserSliceRo::new(rip_addr, size_of::<usize>())
+            .and_then(|x| x.read_usize(token))
         {
             Ok(val) => val,
             Err(err) => {
@@ -187,10 +191,11 @@ pub unsafe fn user_stack_trace(stack: &InterruptStack) {
             break;
         }
 
-        let next_fp = match UserSliceRo::new(fp, size_of::<usize>()).and_then(|x| x.read_usize()) {
-            Ok(val) => val,
-            Err(_err) => break,
-        };
+        let next_fp =
+            match UserSliceRo::new(fp, size_of::<usize>()).and_then(|x| x.read_usize(token)) {
+                Ok(val) => val,
+                Err(_err) => break,
+            };
         if next_fp <= fp {
             println!(
                 "  <Invalid next frame pointer 0x{:>016x}; stack walk ended>",

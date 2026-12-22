@@ -120,7 +120,10 @@ fn inner_maps(fpath_user: UserSliceRw, token: &mut CleanLockToken) -> Result<Vec
                 if let Ok(path_len) =
                     scheme.kfpath(number, fpath_user.reinterpret_unchecked(), token)
                 {
-                    if fpath_user.copy_to_slice(&mut fpath_kernel).is_ok() {
+                    if fpath_user
+                        .copy_to_slice(&mut fpath_kernel, &mut token.downgrade())
+                        .is_ok()
+                    {
                         path_str = core::str::from_utf8(&fpath_kernel[..path_len])
                             .unwrap_or("?")
                             .to_string();

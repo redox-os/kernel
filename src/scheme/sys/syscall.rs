@@ -29,7 +29,7 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
                 let _ = writeln!(
                     string,
                     "  {}",
-                    syscall::debug::format_call(a, b, c, d, e, f, g)
+                    syscall::debug::format_call(a, b, c, d, e, f, g, &mut token.downgrade())
                 );
             }
         }

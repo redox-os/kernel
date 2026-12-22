@@ -489,7 +489,7 @@ impl crate::scheme::KernelScheme for IrqScheme {
         if buffer.len() < size_of::<usize>() {
             return Err(Error::new(EINVAL));
         }
-        let ack = buffer.read_usize()?;
+        let ack = buffer.read_usize(&mut token.downgrade())?;
 
         match HANDLES.read(token.token()).get(file)? {
             &Handle::Irq {
@@ -558,7 +558,7 @@ impl crate::scheme::KernelScheme for IrqScheme {
             _ => return Err(Error::new(EBADF)),
         };
 
-        buf.copy_exactly(&stat)?;
+        buf.copy_exactly(&stat, &mut token.downgrade())?;
 
         Ok(())
     }
@@ -573,7 +573,7 @@ impl crate::scheme::KernelScheme for IrqScheme {
         }
         .into_bytes();
 
-        buf.copy_common_bytes_from_slice(&scheme_path)
+        buf.copy_common_bytes_from_slice(&scheme_path, &mut token.downgrade())
     }
     fn kreadoff(
         &self,
@@ -599,7 +599,7 @@ impl crate::scheme::KernelScheme for IrqScheme {
                 }
                 let current = COUNTS.lock()[handle_irq as usize];
                 if handle_ack != current {
-                    buffer.write_usize(current)?;
+                    buffer.write_usize(current, &mut token.downgrade())?;
                     Ok(size_of::<usize>())
                 } else {
                     Ok(0)
@@ -610,7 +610,7 @@ impl crate::scheme::KernelScheme for IrqScheme {
                 if buffer.len() < size_of::<usize>() {
                     return Err(Error::new(EINVAL));
                 }
-                buffer.write_u32(LogicalCpuId::BSP.get())?;
+                buffer.write_u32(LogicalCpuId::BSP.get(), &mut token.downgrade())?;
                 Ok(size_of::<usize>())
             }
         }

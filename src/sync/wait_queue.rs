@@ -60,10 +60,12 @@ impl<T> WaitQueue<T> {
             let s2_bytes =
                 unsafe { core::slice::from_raw_parts(s2.as_ptr().cast::<u8>(), size_of_val(s2)) };
 
-            let mut bytes_copied = buf.copy_common_bytes_from_slice(s1_bytes)?;
+            let mut bytes_copied =
+                buf.copy_common_bytes_from_slice(s1_bytes, &mut token.downgrade())?;
 
             if let Some(buf_for_s2) = buf.advance(s1_bytes.len()) {
-                bytes_copied += buf_for_s2.copy_common_bytes_from_slice(s2_bytes)?;
+                bytes_copied +=
+                    buf_for_s2.copy_common_bytes_from_slice(s2_bytes, &mut token.downgrade())?;
             }
 
             let _ = inner.drain(..bytes_copied / size_of::<T>());

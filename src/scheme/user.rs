@@ -581,7 +581,7 @@ impl UserInner {
 
                 head_part_of_buf
                     .reinterpret_unchecked::<true, false>()
-                    .copy_to_slice(slice)?;
+                    .copy_to_slice(slice, &mut token.downgrade())?;
             } else {
                 array.buf_mut().fill(0_u8);
             }
@@ -601,7 +601,7 @@ impl UserInner {
                 // FIXME: remove reinterpret_unchecked
                 tail_part_of_buf
                     .reinterpret_unchecked::<true, false>()
-                    .copy_to_slice(to_copy)?;
+                    .copy_to_slice(to_copy, &mut token.downgrade())?;
             } else {
                 array.buf_mut().fill(0_u8);
             }
@@ -766,10 +766,12 @@ impl UserInner {
                     };
 
                     let mut copied = 0_usize;
-                    copied += buf.copy_common_bytes_from_slice(s1_bytes)?;
+                    copied +=
+                        buf.copy_common_bytes_from_slice(s1_bytes, &mut inner_token.downgrade())?;
 
                     if let Some(rest) = buf.advance(copied) {
-                        copied += rest.copy_common_bytes_from_slice(s2_bytes)?;
+                        copied += rest
+                            .copy_common_bytes_from_slice(s2_bytes, &mut inner_token.downgrade())?;
                     }
                     states.sqes.drain(..copied / size_of::<Sqe>());
 
@@ -802,7 +804,7 @@ impl UserInner {
     pub fn write(&self, buf: UserSliceRo, token: &mut CleanLockToken) -> Result<usize> {
         let mut bytes_read = 0;
         for chunk in buf.in_exact_chunks(size_of::<Cqe>()) {
-            match ParsedCqe::parse_cqe(&unsafe { chunk.read_exact::<Cqe>()? })
+            match ParsedCqe::parse_cqe(&unsafe { chunk.read_exact::<Cqe>(&mut token.downgrade())? })
                 .and_then(|p| self.handle_parsed(&p, token))
             {
                 Ok(()) => bytes_read += size_of::<Cqe>(),
@@ -1403,14 +1405,17 @@ impl<const READ: bool, const WRITE: bool> CaptureGuard<READ, WRITE> {
             dst: Some(ref mut dst),
         } = self.head
         {
-            dst.copy_from_slice(&src.buf()[self.base % PAGE_SIZE..][..dst.len()])?;
+            dst.copy_from_slice(
+                &src.buf()[self.base % PAGE_SIZE..][..dst.len()],
+                &mut token.downgrade(),
+            )?;
         }
         if let CopyInfo {
             src: Some(ref src),
             dst: Some(ref mut dst),
         } = self.tail
         {
-            dst.copy_from_slice(&src.buf()[..dst.len()])?;
+            dst.copy_from_slice(&src.buf()[..dst.len()], &mut token.downgrade())?;
         }
         self.release_inner_drop(token)
     }

@@ -304,7 +304,7 @@ impl KernelScheme for SchemeList {
             _ => return Err(Error::new(EBADF)),
         };
         if let Some(inner) = inner_opt {
-            let params = unsafe { user_buf.read_exact::<NewFdParams>()? };
+            let params = unsafe { user_buf.read_exact::<NewFdParams>(&mut token.downgrade())? };
 
             return Ok(OpenResult::External(Arc::new(RwLock::new(
                 FileDescription {
@@ -321,7 +321,9 @@ impl KernelScheme for SchemeList {
         const EXPECTED: &[u8] = b"create-scheme";
         let mut buf = [0u8; EXPECTED.len()];
 
-        if user_buf.copy_common_bytes_to_slice(&mut buf)? < EXPECTED.len() || buf != *EXPECTED {
+        if user_buf.copy_common_bytes_to_slice(&mut buf, &mut token.downgrade())? < EXPECTED.len()
+            || buf != *EXPECTED
+        {
             return Err(Error::new(EINVAL));
         }
 
@@ -339,8 +341,8 @@ impl KernelScheme for SchemeList {
     }
 
     // TODO: remove?
-    fn kfpath(&self, _id: usize, buf: UserSliceWo, _token: &mut CleanLockToken) -> Result<usize> {
-        buf.copy_common_bytes_from_slice("/scheme".as_bytes())
+    fn kfpath(&self, _id: usize, buf: UserSliceWo, token: &mut CleanLockToken) -> Result<usize> {
+        buf.copy_common_bytes_from_slice("/scheme".as_bytes(), &mut token.downgrade())
     }
 
     fn fevent(

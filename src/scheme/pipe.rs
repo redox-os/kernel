@@ -192,7 +192,9 @@ impl KernelScheme for PipeScheme {
 
         let mut buf = [0_u8; 5];
 
-        if user_buf.copy_common_bytes_to_slice(&mut buf)? < 5 || buf != *b"write" {
+        if user_buf.copy_common_bytes_to_slice(&mut buf, &mut token.downgrade())? < 5
+            || buf != *b"write"
+        {
             return Err(Error::new(EINVAL));
         }
 
@@ -283,13 +285,13 @@ impl KernelScheme for PipeScheme {
             let (s1_dst, s2_buf) = user_buf
                 .split_at(s1_count)
                 .expect("s1_count <= user_buf.len()");
-            s1_dst.copy_from_slice(&s1[..s1_count])?;
+            s1_dst.copy_from_slice(&s1[..s1_count], &mut token.downgrade())?;
 
             let s2_count = core::cmp::min(s2_buf.len(), s2.len());
             s2_buf
                 .limit(s2_count)
                 .expect("s2_count <= s2_buf.len()")
-                .copy_from_slice(&s2[..s2_count])?;
+                .copy_from_slice(&s2[..s2_count], &mut token.downgrade())?;
 
             let bytes_read = s1_count + s2_count;
             let _ = vec.drain(..bytes_read);
@@ -353,11 +355,12 @@ impl KernelScheme for PipeScheme {
 
             // TODO: Modify VecDeque so that the unwritten portions can be accessed directly?
             for (idx, chunk) in src_buf.in_variable_chunks(TMPBUF_SIZE).enumerate() {
-                let chunk_byte_count = match chunk.copy_common_bytes_to_slice(&mut tmp_buf) {
-                    Ok(c) => c,
-                    Err(_) if idx > 0 => break,
-                    Err(error) => return Err(error),
-                };
+                let chunk_byte_count =
+                    match chunk.copy_common_bytes_to_slice(&mut tmp_buf, &mut token.downgrade()) {
+                        Ok(c) => c,
+                        Err(_) if idx > 0 => break,
+                        Err(error) => return Err(error),
+                    };
                 vec.extend(&tmp_buf[..chunk_byte_count]);
                 bytes_written += chunk_byte_count;
             }
@@ -386,15 +389,18 @@ impl KernelScheme for PipeScheme {
             }
         }
     }
-    fn kfpath(&self, _id: usize, buf: UserSliceWo, _token: &mut CleanLockToken) -> Result<usize> {
+    fn kfpath(&self, _id: usize, buf: UserSliceWo, token: &mut CleanLockToken) -> Result<usize> {
         //TODO: construct useful path?
-        buf.copy_common_bytes_from_slice("/scheme/pipe/".as_bytes())
+        buf.copy_common_bytes_from_slice("/scheme/pipe/".as_bytes(), &mut token.downgrade())
     }
-    fn kfstat(&self, _id: usize, buf: UserSliceWo, _token: &mut CleanLockToken) -> Result<()> {
-        buf.copy_exactly(&Stat {
-            st_mode: MODE_FIFO | 0o666,
-            ..Default::default()
-        })?;
+    fn kfstat(&self, _id: usize, buf: UserSliceWo, token: &mut CleanLockToken) -> Result<()> {
+        buf.copy_exactly(
+            &Stat {
+                st_mode: MODE_FIFO | 0o666,
+                ..Default::default()
+            },
+            &mut token.downgrade(),
+        )?;
 
         Ok(())
     }

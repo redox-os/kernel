@@ -87,7 +87,7 @@ pub fn futex(
     let timeout_opt = if matches!(op, FUTEX_WAIT | FUTEX_WAIT64) {
         UserSlice::ro(val2, size_of::<TimeSpec>())?
             .none_if_null()
-            .map(|buf| unsafe { buf.read_exact::<TimeSpec>() })
+            .map(|buf| unsafe { buf.read_exact::<TimeSpec>(&mut token.downgrade()) })
             .transpose()?
     } else {
         None
