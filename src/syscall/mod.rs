@@ -104,7 +104,8 @@ pub fn syscall(
             SYS_WRITE => sys_write(fd, UserSlice::ro(c, d)?, token),
             SYS_FMAP => {
                 let addrspace = AddrSpace::current()?;
-                let map = unsafe { UserSlice::ro(c, d)?.read_exact::<Map>()? };
+                let map =
+                    unsafe { UserSlice::ro(c, d)?.read_exact::<Map>(&mut token.downgrade())? };
                 if b == !0 {
                     MemoryScheme::fmap_anonymous(
                         &addrspace,
@@ -186,12 +187,15 @@ pub fn syscall(
                     )?;
 
                     // TODO: bytemuck/plain
-                    let copied = fds_slice.copy_common_bytes_to_slice(unsafe {
-                        core::slice::from_raw_parts_mut(
-                            fds.as_mut_ptr().cast(),
-                            fds.len() * core::mem::size_of::<usize>(),
-                        )
-                    })?;
+                    let copied = fds_slice.copy_common_bytes_to_slice(
+                        unsafe {
+                            core::slice::from_raw_parts_mut(
+                                fds.as_mut_ptr().cast(),
+                                fds.len() * core::mem::size_of::<usize>(),
+                            )
+                        },
+                        &mut token.downgrade(),
+                    )?;
                     call(
                         &fds[..copied / core::mem::size_of::<usize>()],
                         UserSlice::rw(c, d)?,

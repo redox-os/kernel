@@ -101,7 +101,7 @@ impl EventQueue {
             data: timeout,
         };
 
-        let bytes_copied = buf.copy_common_bytes_from_slice(&event)?;
+        let bytes_copied = buf.copy_common_bytes_from_slice(&event, &mut token.downgrade())?;
         Ok(bytes_copied)
     }
 

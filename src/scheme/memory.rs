@@ -284,7 +284,7 @@ impl KernelScheme for MemoryScheme {
 
         match handle_ty {
             HandleTy::Translation => {
-                let virt = VirtualAddress::new(payload.read_usize()?);
+                let virt = VirtualAddress::new(payload.read_usize(&mut token.downgrade())?);
                 let phys = {
                     let mut token = token.token();
                     let addr = AddrSpace::current()?;
@@ -296,7 +296,7 @@ impl KernelScheme for MemoryScheme {
                         .ok_or(Error::new(ENOENT))?;
                     phys
                 };
-                payload.write_usize(phys.data())?;
+                payload.write_usize(phys.data(), &mut token.downgrade())?;
 
                 // could just return address directly, but physaddrs might conflict with the bit
                 // patterns reserved for error codes
@@ -331,11 +331,11 @@ impl KernelScheme for MemoryScheme {
             HandleTy::Translation => Err(Error::new(EOPNOTSUPP)),
         }
     }
-    fn kfpath(&self, _id: usize, buf: UserSliceWo, _token: &mut CleanLockToken) -> Result<usize> {
+    fn kfpath(&self, _id: usize, buf: UserSliceWo, token: &mut CleanLockToken) -> Result<usize> {
         //TODO: construct useful path?
-        buf.copy_common_bytes_from_slice("/scheme/memory/".as_bytes())
+        buf.copy_common_bytes_from_slice("/scheme/memory/".as_bytes(), &mut token.downgrade())
     }
-    fn kfstatvfs(&self, _file: usize, dst: UserSliceWo, _token: &mut CleanLockToken) -> Result<()> {
+    fn kfstatvfs(&self, _file: usize, dst: UserSliceWo, token: &mut CleanLockToken) -> Result<()> {
         let used = used_frames() as u64;
         let free = free_frames() as u64;
 
@@ -345,7 +345,7 @@ impl KernelScheme for MemoryScheme {
             f_bfree: free,
             f_bavail: free,
         };
-        dst.copy_exactly(&stat)?;
+        dst.copy_exactly(&stat, &mut token.downgrade())?;
 
         Ok(())
     }

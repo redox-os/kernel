@@ -15,7 +15,7 @@ use crate::{
     },
     memory::{Page, VirtualAddress, PAGE_SIZE},
     scheme::{CallerCtx, FileHandle, KernelScheme, OpenResult, StrOrBytes},
-    sync::{CleanLockToken, LockToken, RwLock, L4},
+    sync::{CleanLockToken, LockToken, RwLock, L3, L4},
     syscall::{error::*, flag::*},
 };
 
@@ -59,12 +59,16 @@ pub fn file_op_generic_ext<T, U>(
 
     op(&*scheme, desc, token)
 }
-pub fn copy_path_to_buf(raw_path: UserSliceRo, max_len: usize) -> Result<String> {
+pub fn copy_path_to_buf(
+    raw_path: UserSliceRo,
+    max_len: usize,
+    token: &mut LockToken<L3>,
+) -> Result<String> {
     let mut path_buf = vec![0_u8; max_len];
     if raw_path.len() > path_buf.len() {
         return Err(Error::new(ENAMETOOLONG));
     }
-    let path_len = raw_path.copy_common_bytes_to_slice(&mut path_buf)?;
+    let path_len = raw_path.copy_common_bytes_to_slice(&mut path_buf, token)?;
     path_buf.truncate(path_len);
     String::from_utf8(path_buf).map_err(|_| Error::new(EINVAL))
     //core::str::from_utf8(&path_buf[..path_len]).map_err(|_| Error::new(EINVAL))
@@ -81,7 +85,7 @@ pub fn openat_into(
     new_fd: FileHandle,
     token: &mut CleanLockToken,
 ) -> Result<FileHandle> {
-    let path_buf = copy_path_to_buf(raw_path, PATH_MAX)?;
+    let path_buf = copy_path_to_buf(raw_path, PATH_MAX, &mut token.downgrade())?;
 
     let (caller_ctx, scheme, number) = with_current_ctx(token, |context, token| {
         let caller_ctx = context.caller_ctx();
@@ -198,9 +202,10 @@ pub fn call(
     let mut meta = [0_u64; 3];
 
     // TODO: bytemuck/plain
-    let copied = metadata.copy_common_bytes_to_slice(unsafe {
-        core::slice::from_raw_parts_mut(meta.as_mut_ptr().cast(), meta.len() * 8)
-    })?;
+    let copied = metadata.copy_common_bytes_to_slice(
+        unsafe { core::slice::from_raw_parts_mut(meta.as_mut_ptr().cast(), meta.len() * 8) },
+        &mut token.downgrade(),
+    )?;
 
     match flags {
         f if f.contains(CallFlags::WRITE | CallFlags::FD) => {
@@ -306,7 +311,7 @@ fn call_fdwrite(
     let payload_chunks = payload.in_exact_chunks(size_of::<usize>());
     let fds = payload_chunks
         .map(|chunk| {
-            let fd = chunk.read_usize()?;
+            let fd = chunk.read_usize(&mut token.downgrade())?;
             Ok(FileHandle::from(fd))
         })
         .collect::<Result<Vec<_>>>()?;

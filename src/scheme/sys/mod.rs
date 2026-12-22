@@ -193,10 +193,11 @@ impl KernelScheme for SysScheme {
         };
 
         const FIRST: &[u8] = b"/scheme/sys/";
-        let mut bytes_read = buf.copy_common_bytes_from_slice(FIRST)?;
+        let mut bytes_read = buf.copy_common_bytes_from_slice(FIRST, &mut token.downgrade())?;
 
         if let Some(remaining) = buf.advance(FIRST.len()) {
-            bytes_read += remaining.copy_common_bytes_from_slice(path.as_bytes())?;
+            bytes_read +=
+                remaining.copy_common_bytes_from_slice(path.as_bytes(), &mut token.downgrade())?;
         }
 
         Ok(bytes_read)
@@ -233,7 +234,7 @@ impl KernelScheme for SysScheme {
             let data = data_guard.as_ref().ok_or(Error::new(EIO))?;
             data.get(pos..).unwrap_or(&[]).to_vec()
         };
-        buffer.copy_common_bytes_from_slice(&avail_buf)
+        buffer.copy_common_bytes_from_slice(&avail_buf, &mut token.downgrade())
     }
     fn kwriteoff(
         &self,
@@ -256,7 +257,7 @@ impl KernelScheme for SysScheme {
             Handle::SchemeRoot => return Err(Error::new(EBADF)),
         };
         let mut intermediate = [0_u8; 256];
-        let len = buffer.copy_common_bytes_to_slice(&mut intermediate)?;
+        let len = buffer.copy_common_bytes_to_slice(&mut intermediate, &mut token.downgrade())?;
         handler(&intermediate[..len], token)
     }
     fn getdents(
@@ -327,7 +328,7 @@ impl KernelScheme for SysScheme {
                 ..Default::default()
             }
         };
-        buf.copy_exactly(&stat)?;
+        buf.copy_exactly(&stat, &mut token.downgrade())?;
 
         Ok(())
     }

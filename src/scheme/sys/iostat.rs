@@ -71,7 +71,7 @@ fn inner(fpath_user: UserSliceRw, token: &mut CleanLockToken) -> Result<Vec<u8>>
 
                 match scheme.kfpath(number, fpath_user.reinterpret_unchecked(), token) {
                     Ok(path_len) => {
-                        fpath_user.copy_to_slice(&mut fpath_kernel)?;
+                        fpath_user.copy_to_slice(&mut fpath_kernel, &mut token.downgrade())?;
                         let fname = str::from_utf8(&fpath_kernel[..path_len]).unwrap_or("?");
                         let _ = writeln!(string, "{}", fname);
                     }
