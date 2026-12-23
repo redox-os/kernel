@@ -917,7 +917,7 @@ pub fn bulk_insert_fds(
         .map(|description| FileDescriptor { description })
         .collect::<Vec<_>>();
     let handles: Vec<FileHandle> = payload
-        .usizes()
+        .usizes(&mut token.downgrade())
         .map(|res| res.map(FileHandle::from))
         .collect::<Result<_, _>>()?;
 

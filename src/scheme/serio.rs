@@ -165,6 +165,6 @@ impl KernelScheme for SerioScheme {
             HandleKind::SchemeRoot => return Err(Error::new(EBADF)),
         };
 
-        buf.copy_common_bytes_from_slice(&path)
+        buf.copy_common_bytes_from_slice(&path, &mut token.downgrade())
     }
 }

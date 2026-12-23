@@ -1,4 +1,7 @@
-use crate::{arch::flags::FLAG_SINGLESTEP, memory::ArchIntCtx, panic, syscall::IntRegisters};
+use crate::{
+    arch::flags::FLAG_SINGLESTEP, memory::ArchIntCtx, panic, sync::CleanLockToken,
+    syscall::IntRegisters,
+};
 
 #[derive(Default)]
 #[repr(C, packed)]
@@ -84,10 +87,11 @@ impl InterruptStack {
         self.scratch.dump();
         self.preserved.dump();
     }
-    pub fn trace(&self) {
+    pub fn trace(&self /*, TODO: token: &mut CleanLockToken*/) {
+        let mut token = unsafe { CleanLockToken::new() };
         self.dump();
         unsafe {
-            panic::user_stack_trace(&self);
+            panic::user_stack_trace(&self, &mut token.downgrade());
             panic::stack_trace();
         }
     }
@@ -197,10 +201,12 @@ impl InterruptErrorStack {
         println!("CODE:  {:08x}", { self.code });
         self.inner.dump();
     }
+    // TODO: pass token here
     pub fn trace(&self) {
+        let mut token = unsafe { CleanLockToken::new() };
         self.dump();
         unsafe {
-            panic::user_stack_trace(&self.inner);
+            panic::user_stack_trace(&self.inner, &mut token.downgrade());
             panic::stack_trace();
         }
     }

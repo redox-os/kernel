@@ -18,7 +18,7 @@ pub fn clock_gettime(clock: usize, buf: UserSliceWo, token: &mut CleanLockToken)
         _ => return Err(Error::new(EINVAL)),
     };
 
-    buf.copy_exactly(&TimeSpec::from_nanos(arch_time))
+    buf.copy_exactly(&TimeSpec::from_nanos(arch_time), &mut token.downgrade())
 }
 
 /// Nanosleep will sleep by switching the current context
@@ -27,7 +27,7 @@ pub fn nanosleep(
     rem_buf_opt: Option<UserSliceWo>,
     token: &mut CleanLockToken,
 ) -> Result<()> {
-    let req = unsafe { req_buf.read_exact::<TimeSpec>()? };
+    let req = unsafe { req_buf.read_exact::<TimeSpec>(&mut token.downgrade())? };
 
     if req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= time::NANOS_PER_SEC as i32 {
         return Err(Error::new(EINVAL));
@@ -63,12 +63,15 @@ pub fn nanosleep(
     if let Some(rem_buf) = rem_buf_opt {
         let current = time::monotonic(token);
 
-        rem_buf.copy_exactly(&if current < end {
-            let diff = end - current;
-            TimeSpec::from_nanos(diff)
-        } else {
-            TimeSpec::default()
-        })?;
+        rem_buf.copy_exactly(
+            &if current < end {
+                let diff = end - current;
+                TimeSpec::from_nanos(diff)
+            } else {
+                TimeSpec::default()
+            },
+            &mut token.downgrade(),
+        )?;
     }
 
     if was_interrupted {
