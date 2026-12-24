@@ -155,7 +155,9 @@ enum ContextHandle {
 
     // TODO: Remove this once openat is implemented, or allow openat-via-dup via e.g. the top-level
     // directory.
-    OpenViaDup,
+    OpenViaDup {
+        owned: bool,
+    },
     SchedAffinity,
 
     MmapMinAddr(Arc<AddrSpaceWrapper>),
@@ -250,7 +252,7 @@ impl ProcScheme {
             "regs/env" => (ContextHandle::Regs(RegsKind::Env), false),
             "sighandler" => (ContextHandle::Sighandler, false),
             "start" => (ContextHandle::Start, false),
-            "open_via_dup" => (ContextHandle::OpenViaDup, false),
+            "open_via_dup" => (ContextHandle::OpenViaDup { owned: false }, false),
             "mmap-min-addr" => (
                 ContextHandle::MmapMinAddr(Arc::clone(
                     context
@@ -320,7 +322,7 @@ impl ProcScheme {
                             id.get(),
                             Handle {
                                 context,
-                                kind: ContextHandle::OpenViaDup,
+                                kind: ContextHandle::OpenViaDup { owned: true },
                             },
                         );
                         return Ok((id.get(), InternalFlags::empty()));
@@ -332,7 +334,7 @@ impl ProcScheme {
                 (
                     Handle {
                         context,
-                        kind: ContextHandle::OpenViaDup,
+                        kind: ContextHandle::OpenViaDup { owned: false },
                     },
                     false,
                 )
@@ -440,16 +442,18 @@ impl KernelScheme for ProcScheme {
             .remove(&id)
             .ok_or(Error::new(EBADF))?;
 
-        match handle {
-            Handle {
-                context,
-                kind:
-                    ContextHandle::AwaitingAddrSpaceChange {
-                        new,
-                        new_sp,
-                        new_ip,
-                        arg1,
-                    },
+        let context = handle.context;
+        match handle.kind {
+            ContextHandle::OpenViaDup { owned: true } => {
+                let context_ref = context::ContextRef(context);
+                assert!(context::contexts_mut(token.downgrade()).remove(&context_ref));
+                drop(context_ref);
+            }
+            ContextHandle::AwaitingAddrSpaceChange {
+                new,
+                new_sp,
+                new_ip,
+                arg1,
             } => {
                 let old_ctx = try_stop_context(context, token, |context, token| {
                     let regs = context.regs_mut().ok_or(Error::new(EBADFD))?;
@@ -462,7 +466,7 @@ impl KernelScheme for ProcScheme {
                     ))]
                     regs.set_arg1(arg1);
 
-                    Ok(context.set_addr_space(Some(new), token))
+                    Ok(context.set_addr_space(Some((new, token))))
                 })?;
                 if let Some(old_ctx) = old_ctx
                     && let Some(addrspace) = Arc::into_inner(old_ctx)
@@ -474,19 +478,12 @@ impl KernelScheme for ProcScheme {
                     token,
                 );
             }
-            Handle {
-                kind: ContextHandle::AddrSpace { addrspace } | ContextHandle::MmapMinAddr(addrspace),
-                ..
-            } => {
+            ContextHandle::AddrSpace { addrspace } | ContextHandle::MmapMinAddr(addrspace) => {
                 if let Some(addrspace) = Arc::into_inner(addrspace) {
                     addrspace.into_drop(token);
                 }
             }
-
-            Handle {
-                kind: ContextHandle::AwaitingFiletableChange { new_ft },
-                context,
-            } => {
+            ContextHandle::AwaitingFiletableChange { new_ft } => {
                 context.write(token.token()).files = new_ft;
             }
             _ => (),
@@ -752,7 +749,7 @@ impl KernelScheme for ProcScheme {
                         .map(|(r, fl)| OpenResult::SchemeLocal(r, fl))
                 }
                 Handle {
-                    kind: ContextHandle::OpenViaDup,
+                    kind: ContextHandle::OpenViaDup { owned: _ },
                     context,
                 } => {
                     return self
@@ -1376,7 +1373,7 @@ impl ContextHandle {
                 }
                 Ok(size_of::<ProcSchemeAttrs>())
             }
-            ContextHandle::OpenViaDup => {
+            ContextHandle::OpenViaDup { owned: _ } => {
                 let mut args = buf.usizes();
 
                 let user_data = args.next().ok_or(Error::new(EINVAL))??;
@@ -1615,7 +1612,7 @@ impl ContextHandle {
         token: &mut CleanLockToken,
     ) -> Result<usize> {
         match self {
-            ContextHandle::OpenViaDup => {
+            ContextHandle::OpenViaDup { owned: _ } => {
                 let verb: u8 = (*metadata.first().ok_or(Error::new(EINVAL))?)
                     .try_into()
                     .map_err(|_| Error::new(EINVAL))?;
