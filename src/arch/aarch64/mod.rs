@@ -22,6 +22,9 @@ pub mod paging;
 /// Initialization and start function
 pub mod start;
 
+/// System power management
+pub(crate) mod pm;
+
 /// Stop function
 pub mod stop;
 
