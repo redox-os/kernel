@@ -11,9 +11,7 @@ use crate::{
 pub fn signal_handler(token: &mut CleanLockToken) {
     let mut context = context::current_mut();
 
-    let being_sigkilled = context.being_sigkilled;
-
-    if being_sigkilled {
+    if context.rwlock().is_kill_requested() {
         drop(context);
         crate::syscall::process::exit_this_context(None, token);
     }

@@ -147,7 +147,7 @@ pub fn unblock_context(context_lock: &Arc<ContextLock>, token: &mut LockToken<'_
     }
 
     let res = context_lock
-        .write_unless_running(token, |guard| {
+        .write_unless_running::<true, _>(token, |guard| {
             if guard.unblock_no_ipi() {
                 Some((true, guard.cpu_id))
             } else if guard.status.is_runnable() {
@@ -199,6 +199,44 @@ pub fn wakeup_context(
         .push(weak);
 }
 
+pub fn try_stop_context<T>(
+    context_ref: &Arc<ContextLock>,
+    token: &mut CleanLockToken,
+    callback: impl FnOnce(&mut Context, LockToken<'_, L4>) -> Result<T>,
+) -> Result<T> {
+    if is_current(context_ref) {
+        return callback(&mut current_mut(), token.downgrade());
+    }
+    // Stop process
+    context_ref.inc_stop_request();
+
+    // Wait until stopped
+    let mut guard = loop {
+        if let Some(guard) = context_ref.try_write(token.token()) {
+            break guard;
+        }
+
+        crate::ipi::ipi(crate::ipi::IpiKind::Switch, crate::ipi::IpiTarget::Other);
+        crate::percpu::PercpuBlock::current().maybe_handle_tlb_shootdown();
+        switch(token);
+    };
+
+    let (context, l4_token) = guard.token_split();
+    let ret = callback(context, l4_token);
+
+    let prev = context_ref.dec_stop_request();
+
+    let cpu_id = context.cpu_id;
+
+    let wake = prev == 1 && context.status.is_runnable();
+    drop(guard);
+    if wake {
+        wakeup_context(context_ref, cpu_id, &mut token.downgrade());
+    }
+
+    ret
+}
+
 pub fn init(token: &mut CleanLockToken, kstack: Kstack) {
     let owner = None; // kmain not owned by any fd
     let mut context = Context::new(owner, kstack).expect("failed to create kmain context");
@@ -223,7 +261,7 @@ pub fn init(token: &mut CleanLockToken, kstack: Kstack) {
     context.status = Status::Runnable;
     context.cpu_id = Some(cpu_id);
 
-    let context_lock = Arc::new(ContextLock::new(context));
+    let context_lock = Arc::new(ContextLock::new(context, true));
     context_lock.set_cpu_id(cpu_id);
 
     let context_ref = ContextRef(Arc::clone(&context_lock));
@@ -430,6 +468,7 @@ pub fn spawn(
     owner_proc_id: Option<NonZeroUsize>,
     func: extern "C" fn(),
     token: &mut CleanLockToken,
+    init: impl FnOnce(&mut Context),
 ) -> Result<Arc<ContextLock>> {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let cpu_id = percpu::PercpuBlock::current()
@@ -451,8 +490,9 @@ pub fn spawn(
         .setup_initial_call(&context.kstack, func, userspace_allowed);
 
     context.userspace = userspace_allowed;
+    init(&mut context);
 
-    let context_lock = Arc::new(ContextLock::new(context));
+    let context_lock = Arc::new(ContextLock::new(context, false));
     let context_ref = ContextRef(Arc::clone(&context_lock));
     contexts_mut(token.downgrade()).insert(context_ref);
 

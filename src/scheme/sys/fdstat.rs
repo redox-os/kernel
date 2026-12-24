@@ -39,7 +39,9 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
     let mut contexts = contexts(token.token());
     let (contexts, mut token) = contexts.token_split();
     'contexts: for context in contexts.iter() {
-        let mut context_guard = context.read(token.token());
+        let Some(mut context_guard) = context.try_read(token.token()) else {
+            continue;
+        };
         let (context, token) = context_guard.token_split();
         let mut files_guard = context.files.read(token);
         let (files, mut token) = files_guard.token_split();
