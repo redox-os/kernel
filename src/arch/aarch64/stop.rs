@@ -1,7 +1,7 @@
-use crate::{arch::device::psci, sync::CleanLockToken};
+use crate::{arch::pm, sync::CleanLockToken};
 
-fn halt_after_failed_psci(operation: &str, error: psci::CallError) -> ! {
-    error!("PSCI {} failed: {:?}", operation, error);
+fn halt_after_failure(operation: &str, error: pm::CallError) -> ! {
+    error!("{} failed: {:?}", operation, error);
     loop {
         unsafe {
             crate::arch::interrupt::disable();
@@ -12,23 +12,20 @@ fn halt_after_failed_psci(operation: &str, error: psci::CallError) -> ! {
 
 pub unsafe fn kreset() -> ! {
     println!("kreset");
-    match psci::system_reset() {
-        Ok(()) => unreachable!(),
-        Err(error) => halt_after_failed_psci("SYSTEM_RESET", error),
-    }
+    unsafe { emergency_reset() }
 }
 
 pub unsafe fn emergency_reset() -> ! {
-    match psci::system_reset() {
+    match pm::system_reset() {
         Ok(()) => unreachable!(),
-        Err(error) => halt_after_failed_psci("SYSTEM_RESET", error),
+        Err(error) => halt_after_failure("SYSTEM_RESET", error),
     }
 }
 
 pub unsafe fn kstop(_token: &mut CleanLockToken) -> ! {
     println!("kstop");
-    match psci::system_off() {
+    match pm::system_off() {
         Ok(()) => unreachable!(),
-        Err(error) => halt_after_failed_psci("SYSTEM_OFF", error),
+        Err(error) => halt_after_failure("SYSTEM_OFF", error),
     }
 }
