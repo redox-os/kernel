@@ -1661,9 +1661,8 @@ impl KernelScheme for UserScheme {
         ctx: CallerCtx,
         token: &mut CleanLockToken,
     ) -> Result<OpenResult> {
-        let inner = self.inner.clone();
-        let mut address = inner.capture_user(buf, token)?;
-        let result = inner.call(
+        let mut address = self.inner.capture_user(buf, token)?;
+        let result = self.inner.call(
             ctx,
             Vec::new(),
             Opcode::Dup,
@@ -1836,10 +1835,8 @@ impl KernelScheme for UserScheme {
         flags: MunmapFlags,
         token: &mut CleanLockToken,
     ) -> Result<()> {
-        let inner = self.inner.clone();
-
         let ctx = { context::current_ref().caller_ctx() };
-        let res = inner.call(
+        let res = self.inner.call(
             ctx,
             Vec::new(),
             Opcode::Munmap,
@@ -1936,8 +1933,6 @@ impl KernelScheme for UserScheme {
         metadata: &[u64],
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        let inner = self.inner.clone();
-
         let mut sendfd_flags = SendFdFlags::empty();
         if flags.contains(CallFlags::FD_EXCLUSIVE) {
             sendfd_flags |= SendFdFlags::EXCLUSIVE;
@@ -1945,7 +1940,7 @@ impl KernelScheme for UserScheme {
 
         let ctx = { context::current_ref().caller_ctx() };
         let len = descs.len();
-        inner
+        self.inner
             .call(
                 ctx,
                 descs,
@@ -1970,7 +1965,6 @@ impl KernelScheme for UserScheme {
         metadata: &[u64],
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        let inner = self.inner.clone();
         if !payload.len().is_multiple_of(size_of::<usize>()) {
             return Err(Error::new(EINVAL));
         }
@@ -1981,7 +1975,7 @@ impl KernelScheme for UserScheme {
         }
         let ctx = { context::current_ref().caller_ctx() };
         let len = payload.len() / size_of::<usize>();
-        let res = inner.call(
+        let res = self.inner.call(
             ctx,
             Vec::new(),
             Opcode::Recvfd,
