@@ -1,7 +1,7 @@
 use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
 use arrayvec::ArrayString;
 use core::{
-    mem::{self, size_of},
+    mem::size_of,
     num::NonZeroUsize,
     ops::{Deref, DerefMut},
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
@@ -479,6 +479,15 @@ impl ContextLock {
         (cpu != LogicalCpuId::NONE.into()).then(|| cpu.into())
     }
 
+    pub fn is_current(&self) -> bool {
+        core::ptr::eq(
+            self.inner.as_mut_ptr().cast_const(),
+            PercpuBlock::current()
+                .switch_internals
+                .current_context_ptr(),
+        )
+    }
+
     pub fn is_stop_requested(&self) -> bool {
         (self.stop_requests.load(Ordering::Acquire)) > 0
     }
@@ -627,7 +636,7 @@ impl ContextLock {
         self: &'a Arc<Self>,
         token: LockToken<'a, LP>,
     ) -> Option<ContextReadGuard<'a>> {
-        if crate::context::is_current(self) {
+        if self.is_current() {
             Some(ContextReadGuard::Current(
                 crate::context::current_ref(),
                 LockToken::downgraded(token),
@@ -643,7 +652,7 @@ impl ContextLock {
         self: &'a Arc<Self>,
         token: LockToken<'a, LP>,
     ) -> Option<ContextWriteGuard<'a>> {
-        if crate::context::is_current(self) {
+        if self.is_current() {
             Some(ContextWriteGuard::Current(
                 crate::context::current_mut(),
                 LockToken::downgraded(token),
@@ -690,6 +699,12 @@ impl ArcContextLockWriteGuard {
         }
         self.guard.block(reason)
     }
+
+    /// Check if any signal is currently pending.
+    pub fn is_interrupted(&self) -> bool {
+        self.sigcontrol()
+            .is_some_and(|(control, pctl, _)| control.currently_pending_unblocked(pctl) != 0)
+    }
 }
 
 impl Deref for ArcContextLockWriteGuard {
@@ -717,7 +732,7 @@ pub struct BorrowedHtBuf {
 impl BorrowedHtBuf {
     pub fn head_locked() -> Result<Self> {
         let frame = &mut context::current_mut().syscall_head;
-        match mem::replace(frame, SyscallFrame::Dummy) {
+        match core::mem::replace(frame, SyscallFrame::Dummy) {
             SyscallFrame::Free(free_frame) => {
                 *frame = SyscallFrame::Used {
                     _frame: free_frame.get(),
@@ -732,7 +747,7 @@ impl BorrowedHtBuf {
     }
     pub fn tail_locked() -> Result<Self> {
         let frame = &mut context::current_mut().syscall_tail;
-        match mem::replace(frame, SyscallFrame::Dummy) {
+        match core::mem::replace(frame, SyscallFrame::Dummy) {
             SyscallFrame::Free(free_frame) => {
                 *frame = SyscallFrame::Used {
                     _frame: free_frame.get(),

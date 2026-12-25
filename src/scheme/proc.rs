@@ -1224,7 +1224,7 @@ impl ContextHandle {
                         Ok(size_of::<usize>())
                     }
                     ContextVerb::ForceKill => {
-                        if context::is_current(&context) {
+                        if context.is_current() {
                             //trace!("FORCEKILL SELF {} {}", context.debug_id, context.pid);
                             // The following functionality simplifies the cleanup step when detached threads
                             // terminate.
@@ -1326,7 +1326,7 @@ impl ContextHandle {
 
                 match context_verb {
                     ContextVerb::ForceKill => {
-                        if context::is_current(&context) {
+                        if context.is_current() {
                             //trace!("FORCEKILL SELF {} {}", context.debug_id, context.pid);
                             // The following functionality simplifies the cleanup step when detached threads
                             // terminate.
@@ -1731,7 +1731,7 @@ fn write_env_regs(
     regs: EnvRegisters,
     token: &mut CleanLockToken,
 ) -> Result<()> {
-    if context::is_current(context) {
+    if context.is_current() {
         context::current_mut().write_current_env_regs(regs)
     } else {
         try_stop_context(context, token, |context, _| context.write_env_regs(regs))
@@ -1739,7 +1739,7 @@ fn write_env_regs(
 }
 
 fn read_env_regs(context: &Arc<ContextLock>, token: &mut CleanLockToken) -> Result<EnvRegisters> {
-    if context::is_current(&context) {
+    if context.is_current() {
         context::current_ref().read_current_env_regs()
     } else {
         try_stop_context(context, token, |context, _| context.read_env_regs())

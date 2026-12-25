@@ -40,7 +40,7 @@ fn panic_handler_inner(info: &PanicInfo) -> ! {
     }
 
     let current_ref = context::try_current();
-    let Some(context) = current_ref else {
+    let Ok(Some(context)) = current_ref else {
         println!("CPU {}, CID <none>", cpu_id());
 
         println!("HALT");
