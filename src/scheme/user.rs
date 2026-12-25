@@ -49,6 +49,8 @@ struct States {
 pub struct UserInner {
     root_id: SchemeId,
     pub scheme_id: SchemeId,
+    addr_space: Weak<AddrSpaceWrapper>,
+    /// should only be used for wake and direct-switch hint
     context: Weak<ContextLock>,
     states: Mutex<L1, States>,
 }
@@ -177,11 +179,17 @@ impl ParsedCqe {
 const DEF_ALLOW_DIRECT_SWITCH: bool = true;
 
 impl UserInner {
-    pub fn new(root_id: SchemeId, scheme_id: SchemeId, context: Weak<ContextLock>) -> UserInner {
+    pub fn new(
+        root_id: SchemeId,
+        scheme_id: SchemeId,
+        context: Weak<ContextLock>,
+        addr_space: Weak<AddrSpaceWrapper>,
+    ) -> UserInner {
         UserInner {
             root_id,
             scheme_id,
             context,
+            addr_space,
             states: Mutex::new(States {
                 sqes: VecDeque::with_capacity(32),
                 states: Slab::with_capacity(32),
@@ -406,20 +414,14 @@ impl UserInner {
         buf: UserSlice<READ, WRITE>,
         token: &mut CleanLockToken,
     ) -> Result<CaptureGuard<READ, WRITE>> {
-        UserInner::capture_inner(&self.context, buf, token)
+        UserInner::capture_inner(&self.addr_space, buf, token)
     }
     fn copy_and_capture_tail(
         &self,
         buf: &[u8],
         token: &mut CleanLockToken,
     ) -> Result<CaptureGuard<false, false>> {
-        let dst_addr_space = {
-            try_stop_context(
-                &self.context.upgrade().ok_or(Error::new(ENODEV))?,
-                token,
-                |c, _| c.addr_space().cloned(),
-            )?
-        };
+        let dst_addr_space = self.addr_space.upgrade().ok_or(Error::new(ENODEV))?;
 
         let mut tail = BorrowedHtBuf::tail_locked()?;
         let tail_frame = tail.frame();
@@ -469,14 +471,11 @@ impl UserInner {
         })
     }
 
-    // TODO: Use an address space Arc over a context Arc. While contexts which share address spaces
-    // still can access borrowed scheme pages, it would both be cleaner and would handle the case
-    // where the initial context is closed.
     /// Capture a buffer owned by userspace, mapping it contiguously onto scheme memory.
     // TODO: Hypothetical accept_head_leak, accept_tail_leak options might be useful for
     // libc-controlled buffer pools.
     fn capture_inner<const READ: bool, const WRITE: bool>(
-        context_weak: &Weak<ContextLock>,
+        addr_space_weak: &Weak<AddrSpaceWrapper>,
         user_buf: UserSlice<READ, WRITE>,
         token: &mut CleanLockToken,
     ) -> Result<CaptureGuard<READ, WRITE>> {
@@ -510,19 +509,7 @@ impl UserInner {
         }
 
         let cur_space_lock = AddrSpace::current()?;
-        let dst_space_lock = {
-            match context_weak.upgrade() {
-                Some(ctx) => {
-                    if context::is_current(&ctx) {
-                        // Will bail below this code
-                        Arc::clone(&cur_space_lock)
-                    } else {
-                        try_stop_context(&ctx, token, |c, _| c.addr_space().cloned())?
-                    }
-                }
-                None => return Err(Error::new(ESRCH)),
-            }
-        };
+        let dst_space_lock = addr_space_weak.upgrade().ok_or(Error::new(ESRCH))?;
 
         if Arc::ptr_eq(&dst_space_lock, &cur_space_lock) {
             // Same address space, no need to remap anything!
@@ -542,6 +529,7 @@ impl UserInner {
                 addrsp: Some(dst_space_lock),
             });
         }
+        drop(cur_space_lock);
 
         let (src_page, page_count, offset) = page_range_containing(user_buf.addr(), user_buf.len());
 
@@ -597,7 +585,7 @@ impl UserInner {
         } else {
             None
         };
-
+        let cur_space_lock = AddrSpace::current()?;
         let (mut dst_space_guard, mut cur_space_guard_opt) = if middle_page_count > 0 {
             let (dst, cur) = dst_space_lock.acquire_two_write(&cur_space_lock, token.downgrade());
             (dst, Some(cur))
@@ -681,6 +669,9 @@ impl UserInner {
             )?;
         }
 
+        drop(cur_space_guard_opt);
+        drop(cur_space_lock);
+
         let tail = if let Some(array) = tail_buf_opt {
             let tail_dst_page = first_middle_dst_page.next_by(middle_page_count);
             let frame = array.frame();
@@ -710,7 +701,6 @@ impl UserInner {
             }
         };
 
-        drop(cur_space_guard_opt);
         drop(dst_space_guard);
 
         let base = free_span.base.start_address().data() + offset;
@@ -1086,13 +1076,7 @@ impl UserInner {
             return Err(Error::new(EINVAL));
         }
 
-        let src_address_space = {
-            try_stop_context(
-                &self.context.upgrade().ok_or(Error::new(ENODEV))?,
-                token,
-                |c, _| c.addr_space().cloned(),
-            )?
-        };
+        let src_address_space = self.addr_space.upgrade().ok_or(Error::new(ENODEV))?;
         if Arc::ptr_eq(&src_address_space, &dst_addr_space) {
             return Err(Error::new(EBUSY));
         }
@@ -1348,12 +1332,8 @@ impl<const READ: bool, const WRITE: bool> CaptureGuard<READ, WRITE> {
                 addrsp.into_drop(token);
             }
         }
-        if let Some(src) = self.head.src.take() {
-            src.into_drop(token);
-        }
-        if let Some(src) = self.tail.src.take() {
-            src.into_drop(token);
-        }
+        drop(self.head.src.take());
+        drop(self.tail.src.take());
         res
     }
     fn release_inner(&mut self, token: &mut CleanLockToken) -> Result<()> {

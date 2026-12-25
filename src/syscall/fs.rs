@@ -427,11 +427,10 @@ pub fn funmap(virtual_address: usize, length: usize, token: &mut CleanLockToken)
         );
     }
 
-    let addr_space = AddrSpace::current()?;
     let span = PageSpan::validate_nonempty(VirtualAddress::new(virtual_address), length_aligned)
         .ok_or(Error::new(EINVAL))?;
     let unpin = false;
-    let notify = addr_space.munmap(span, unpin, token)?;
+    let notify = { AddrSpace::current()?.munmap(span, unpin, token)? };
     handle_notify_files(notify, token);
 
     Ok(0)

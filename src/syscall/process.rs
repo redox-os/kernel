@@ -9,7 +9,7 @@ use crate::{
         context::SyscallFrame,
         file::{FileDescription, FileDescriptor, InternalFlags, KernelSchemeRef},
         memory::{AddrSpace, AddrSpaceWrapper, Grant, PageSpan},
-        Context, ContextLock,
+        Context,
     },
     event,
     sync::{CleanLockToken, RwLock},

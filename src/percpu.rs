@@ -4,7 +4,7 @@ use alloc::{
 };
 use core::{
     cell::{Cell, RefCell},
-    sync::atomic::{AtomicBool, AtomicPtr, Ordering},
+    sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
 };
 use spin::Once;
 
@@ -36,8 +36,8 @@ pub struct PercpuBlock {
     /// Context management
     pub switch_internals: ContextSwitchPercpu,
 
-    pub current_addrsp: RefCell<Option<Arc<AddrSpaceWrapper>>>,
-    pub wants_tlb_shootdown: AtomicBool,
+    pub tlb_req: AtomicUsize,
+    pub tlb_ack: AtomicUsize,
 
     // TODO: Put mailbox queues here, e.g. for TLB shootdown? Just be sure to 128-byte align it
     // first to avoid cache invalidation.
@@ -91,9 +91,9 @@ pub fn get_all_stats() -> Vec<(LogicalCpuId, CpuStatsData)> {
 
 // PercpuBlock::current() is implemented somewhere in the arch-specific modules
 
-pub fn shootdown_tlb_ipi(target: Option<LogicalCpuId>) {
+pub fn shootdown_tlb_ipi(target: Option<LogicalCpuId>) -> Option<usize> {
     if cfg!(not(feature = "multi_core")) {
-        return;
+        return None;
     }
 
     if let Some(target) = target {
@@ -102,22 +102,19 @@ pub fn shootdown_tlb_ipi(target: Option<LogicalCpuId>) {
 
         let Some(percpublock) = get_percpu_block(target) else {
             warn!("Trying to TLB shootdown a CPU that doesn't exist or isn't initialized.");
-            return;
+            return None;
         };
-        #[expect(clippy::bool_comparison)]
-        while percpublock
-            .wants_tlb_shootdown
-            .swap(true, Ordering::Release)
-            == true
-        {
-            // Load is faster than CAS or on x86, LOCK BTS
-            while percpublock.wants_tlb_shootdown.load(Ordering::Relaxed) == true {
-                my_percpublock.maybe_handle_tlb_shootdown();
-                core::hint::spin_loop();
-            }
-        }
+
+        let target_ack = percpublock
+            .tlb_req
+            .fetch_add(1, Ordering::Release)
+            .wrapping_add(1);
+
+        // See `switch_addr_space`,
+        core::sync::atomic::fence(Ordering::SeqCst);
 
         crate::ipi::ipi_single(crate::ipi::IpiKind::Tlb, percpublock);
+        Some(target_ack)
     } else {
         let current = crate::cpu_id();
         for id in 0..crate::cpu_count() {
@@ -125,24 +122,28 @@ pub fn shootdown_tlb_ipi(target: Option<LogicalCpuId>) {
             // destination shorthand "all CPUs".
             let id = LogicalCpuId::new(id);
             if id != current {
-                shootdown_tlb_ipi(Some(id));
+                let _ = shootdown_tlb_ipi(Some(id));
             }
         }
+        None
     }
 }
+
 impl PercpuBlock {
     pub fn maybe_handle_tlb_shootdown(&self) {
-        #[expect(clippy::bool_comparison)]
-        if self.wants_tlb_shootdown.swap(false, Ordering::Relaxed) == false {
+        // Let `req` newer than `ack`.
+        let ack = self.tlb_ack.load(Ordering::Acquire);
+        let req = self.tlb_req.load(Ordering::Acquire);
+        if ack == req {
             return;
         }
 
         // TODO: Finer-grained flush
         crate::memory::RmmA::invalidate_all();
 
-        if let Some(addrsp) = &*self.current_addrsp.borrow() {
-            addrsp.tlb_ack.fetch_add(1, Ordering::Release);
-        }
+        let _ = self
+            .tlb_ack
+            .compare_exchange(ack, req, Ordering::Release, Ordering::Relaxed);
     }
 }
 
@@ -178,11 +179,12 @@ impl PercpuBlock {
         drop(prev_guard);
     }
 
+    /// Switch current addr_space, return next_addrsp lock
     pub(crate) unsafe fn switch_addr_space(
         &self,
         prev_addrsp: Option<&Arc<AddrSpaceWrapper>>,
         next_addrsp: Option<AddrSpaceSwitchReadGuard>,
-    ) {
+    ) -> Option<Arc<AddrSpaceWrapper>> {
         let retain_pgtbl = match (&prev_addrsp, &next_addrsp) {
             (Some(p), Some(n)) => Arc::ptr_eq(p, &n.arc),
             (Some(_), None) | (None, Some(_)) => false,
@@ -191,21 +193,13 @@ impl PercpuBlock {
 
         if retain_pgtbl {
             // If we are not switching to a different address space, we can simply return early.
-            return;
+            return next_addrsp.map(|a| a.arc);
         }
-
-        assert!(
-            match (self.current_addrsp.borrow().as_ref(), &prev_addrsp) {
-                (Some(p), Some(n)) => Arc::ptr_eq(p, n),
-                (Some(_), None) | (None, Some(_)) => false,
-                (None, None) => true,
-            }
-        );
 
         if let Some(prev) = prev_addrsp {
             prev.used_by.atomic_clear(self.cpu_id);
 
-            // See [`Flusher::flush`].
+            // See [`shootdown_tlb_ipi`].
             //
             // Without the fence, `wants_tlb_shootdown` check *may* happen
             // before the CPU is removed from the `used_by` set. Hence, if a
@@ -222,19 +216,17 @@ impl PercpuBlock {
             Some(AddrSpaceSwitchReadGuard { lock, arc }) => {
                 arc.used_by.atomic_set(self.cpu_id);
                 // Tell future TLB shootdown handlers that next_addrsp is the current address space.
-                let old = self.current_addrsp.borrow_mut().replace(arc);
                 unsafe {
                     lock.table.utable.make_current();
                 }
                 drop(lock);
-                drop(old);
+                Some(arc)
             }
             None => {
-                let old = self.current_addrsp.borrow_mut().take();
                 unsafe {
                     crate::memory::RmmA::set_table(rmm::TableKind::User, empty_cr3());
                 }
-                drop(old);
+                None
             }
         }
     }
@@ -242,8 +234,8 @@ impl PercpuBlock {
         Self {
             cpu_id,
             switch_internals: ContextSwitchPercpu::default(),
-            current_addrsp: RefCell::new(None),
-            wants_tlb_shootdown: AtomicBool::new(false),
+            tlb_ack: AtomicUsize::new(0),
+            tlb_req: AtomicUsize::new(0),
             ptrace_flags: Cell::new(PtraceFlags::empty()),
             ptrace_session: RefCell::new(None),
             inside_syscall: Cell::new(false),

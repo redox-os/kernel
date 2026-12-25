@@ -115,8 +115,13 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
         .and_then(|fpath_user| inner(fpath_user, token));
 
     {
-        let addr_space = AddrSpace::current()?;
-        let res = addr_space.munmap(PageSpan::new(fpath_page, page_count.get()), false, token)?;
+        let res = {
+            AddrSpace::current()?.munmap(
+                PageSpan::new(fpath_page, page_count.get()),
+                false,
+                token,
+            )?
+        };
         handle_notify_files(res, token);
     }
 

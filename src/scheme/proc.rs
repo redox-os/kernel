@@ -1233,7 +1233,7 @@ impl ContextHandle {
                                 let size = args.next().ok_or(Error::new(EINVAL))??;
 
                                 if size > 0 {
-                                    let addrsp = AddrSpace::current()?;
+                                    let addrsp = Arc::clone(&*AddrSpace::current()?);
                                     let res = addrsp.munmap(
                                         PageSpan::validate_nonempty(
                                             VirtualAddress::new(base),
@@ -1335,7 +1335,7 @@ impl ContextHandle {
                                 let size = args.next().ok_or(Error::new(EINVAL))??;
 
                                 if size > 0 {
-                                    let addrsp = AddrSpace::current()?;
+                                    let addrsp = Arc::clone(&*AddrSpace::current()?);
                                     let res = addrsp.munmap(
                                         PageSpan::validate_nonempty(
                                             VirtualAddress::new(base),

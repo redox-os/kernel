@@ -4,6 +4,7 @@
 
 extern crate syscall;
 
+use alloc::sync::Arc;
 use syscall::{RwFlags, O_FCNTL_MASK};
 
 pub use self::syscall::{
@@ -103,19 +104,19 @@ pub fn syscall(
             ),
             SYS_WRITE => sys_write(fd, UserSlice::ro(c, d)?, token),
             SYS_FMAP => {
-                let addrspace = AddrSpace::current()?;
                 let map = unsafe { UserSlice::ro(c, d)?.read_exact::<Map>()? };
                 if b == !0 {
                     MemoryScheme::fmap_anonymous(
-                        &addrspace,
+                        &*AddrSpace::current()?,
                         &map,
                         false,
                         MemoryType::Writeback,
                         token,
                     )
                 } else {
+                    let addrsp = Arc::clone(&*AddrSpace::current()?);
                     file_op_generic(fd, token, |scheme, number, token| {
-                        scheme.kfmap(number, &addrspace, &map, false, token)
+                        scheme.kfmap(number, &addrsp, &map, false, token)
                     })
                 }
             }

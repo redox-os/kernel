@@ -18,7 +18,7 @@ use crate::{
     context::{
         self,
         memory::{AccessMode, PfError},
-        ArcContextLockWriteGuard, ContextLock, ContextReadGuard, ContextWriteGuard,
+        ArcContextLockWriteGuard,
     },
     kernel_executable_offsets::{__usercopy_end, __usercopy_start},
     numa::{self, FreeListMask},

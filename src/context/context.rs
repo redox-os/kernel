@@ -1,7 +1,7 @@
 use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
 use arrayvec::ArrayString;
 use core::{
-    mem::{self, size_of, ManuallyDrop},
+    mem::{self, size_of},
     num::NonZeroUsize,
     ops::{Deref, DerefMut},
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
@@ -372,13 +372,7 @@ impl Context {
         let addr_space = if self.is_current_context() {
             let new_guard =
                 addr_space.map(|(new, token)| AddrSpaceSwitchReadGuard::read(new, token));
-            let addr_space = new_guard.as_ref().map(|g| g.arc.clone());
-
-            unsafe {
-                PercpuBlock::current().switch_addr_space(self.addr_space.as_ref(), new_guard);
-            }
-
-            addr_space
+            unsafe { PercpuBlock::current().switch_addr_space(self.addr_space.as_ref(), new_guard) }
         } else {
             addr_space.map(|(addr, _)| addr)
         };
@@ -786,14 +780,10 @@ impl BorrowedHtBuf {
         Ok(unsafe { &mut *self.buf_mut().as_mut_ptr().cast() })
     }
     */
+}
 
-    pub fn into_drop(self, token: &mut CleanLockToken) {
-        let mut this = ManuallyDrop::new(self);
-        this.inner_drop(token);
-        // this.inner is already dropped
-    }
-
-    fn inner_drop(&mut self, _token: &mut CleanLockToken) {
+impl Drop for BorrowedHtBuf {
+    fn drop(&mut self) {
         let Some(inner) = self.inner.take() else {
             return;
         };
@@ -804,17 +794,6 @@ impl BorrowedHtBuf {
             } else {
                 &mut context.syscall_tail
             }) = SyscallFrame::Free(inner);
-        }
-    }
-}
-
-impl Drop for BorrowedHtBuf {
-    fn drop(&mut self) {
-        let mut token = unsafe { CleanLockToken::new() };
-        self.inner_drop(&mut token);
-        #[cfg(feature = "drop_panic")]
-        {
-            panic!("BorrowedHtBuf dropped");
         }
     }
 }

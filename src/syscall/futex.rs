@@ -93,31 +93,35 @@ pub fn futex(
         None
     };
 
-    let current_addrsp = AddrSpace::current()?;
+    let target_physaddr = {
+        let (needs_correction, phys_opt) = {
+            let addrsp = AddrSpace::current()?;
+            let addrsp_guard = addrsp.acquire_read(token.downgrade());
+            let needs_correction = addrsp_guard
+                .grants
+                .contains(page)
+                .is_some_and(|(_, info)| matches!(info.provider, Provider::Allocated { .. }));
+            let phys_opt = (!needs_correction)
+                .then(|| validate_and_translate_virt(&addrsp_guard, target_virtaddr))
+                .flatten();
+            (needs_correction, phys_opt)
+        };
 
-    // Keep the address space locked so we can safely read from the physical address. Unlock it
-    // before context switching.
-    let addr_space_guard = current_addrsp.acquire_read(token.downgrade());
-    let needs_correction = match addr_space_guard.grants.contains(page) {
-        Some((_, info)) => matches!(info.provider, Provider::Allocated { .. }),
-        None => false,
-    };
-
-    let addr_space_guard = if needs_correction {
-        drop(addr_space_guard);
-        crate::context::memory::try_correcting_page_tables(page, AccessMode::Write, token)
-            .map_err(|err| match err {
-                crate::context::memory::PfError::Oom => Error::new(ENOMEM),
-                crate::context::memory::PfError::Segv => Error::new(EFAULT),
-                _ => Error::new(EFAULT),
-            })?;
-        current_addrsp.acquire_read(token.downgrade())
-    } else {
-        addr_space_guard
-    };
-
-    let target_physaddr = validate_and_translate_virt(&addr_space_guard, target_virtaddr)
-        .ok_or(Error::new(EFAULT))?;
+        if needs_correction {
+            crate::context::memory::try_correcting_page_tables(page, AccessMode::Write, token)
+                .map_err(|err| match err {
+                    crate::context::memory::PfError::Oom => Error::new(ENOMEM),
+                    crate::context::memory::PfError::Segv => Error::new(EFAULT),
+                    _ => Error::new(EFAULT),
+                })?;
+            let addrsp = AddrSpace::current()?;
+            let addrsp_guard = addrsp.acquire_read(token.downgrade());
+            validate_and_translate_virt(&addrsp_guard, target_virtaddr)
+        } else {
+            phys_opt
+        }
+    }
+    .ok_or(Error::new(EFAULT))?;
 
     match op {
         // TODO: FUTEX_WAIT_MULTIPLE?
@@ -130,31 +134,29 @@ pub fn futex(
                 return Err(Error::new(EINVAL));
             }
 
+            let context_lock = {
+                let mut context = context::current_mut();
+                if context.is_interrupted() {
+                    return Err(Error::new(EINTR));
+                }
+                context.wake = timeout_opt.map(|time| time.to_nanos());
+                context.block("futex");
+                // Do not return early until rollback handled
+                Arc::downgrade(context.rwlock())
+            };
+
+            // Target target_physaddr
+            let futexes = FUTEXES.lock(token.token());
+            let (mut futexes, mut lock_token) = futexes.into_split();
+            futexes
+                .entry(target_physaddr)
+                .or_insert_with(Vec::new)
+                .push(FutexEntry { context_lock });
+
+            // Now reacquire again to read
+            let (new_target_physaddr, fetched, expected) = if let Ok(current_addrsp) =
+                AddrSpace::current()
             {
-                let context_lock = {
-                    let mut context = context::current_mut();
-
-                    // Drop and block this context
-                    drop(addr_space_guard);
-
-                    if context.is_interrupted() {
-                        return Err(Error::new(EINTR));
-                    }
-                    context.wake = timeout_opt.map(|time| time.to_nanos());
-                    context.block("futex");
-                    // Do not return early until rollback handled
-                    Arc::downgrade(context.rwlock())
-                };
-
-                // Target target_physaddr
-                let futexes = FUTEXES.lock(token.token());
-                let (mut futexes, mut lock_token) = futexes.into_split();
-                futexes
-                    .entry(target_physaddr)
-                    .or_insert_with(Vec::new)
-                    .push(FutexEntry { context_lock });
-
-                // Now rearcquire again to read
                 let addr_space_guard = current_addrsp.acquire_read(lock_token.downgrade());
 
                 // Might be changing, read again to make sure
@@ -201,25 +203,26 @@ pub fn futex(
                     (0, 1)
                 };
 
-                drop(addr_space_guard);
+                (new_target_physaddr, fetched, expected)
+            } else {
+                (None, 0, 1)
+            };
 
-                if new_target_physaddr.is_none_or(|new| new != target_physaddr)
-                    || fetched != expected
-                {
-                    // The value or physical address is changed before switching, rollback
-                    // TODO: Changing physical address should still be allowed, but our futex can't handle remap
-                    if let Entry::Occupied(futexes_entry) = futexes.entry(target_physaddr) {
-                        let _ = remove_futex_entry(futexes_entry);
-                    }
-                    drop(futexes);
-                    {
-                        let mut ctx = context::current_mut();
-                        ctx.wake = None;
-                        ctx.unblock_no_ipi();
-                    }
-                    return Err(Error::new(EAGAIN));
+            if new_target_physaddr.is_none_or(|new| new != target_physaddr) || fetched != expected {
+                // The value or physical address is changed before switching, rollback
+                // TODO: Changing physical address should still be allowed, but our futex can't handle remap
+                if let Entry::Occupied(futexes_entry) = futexes.entry(target_physaddr) {
+                    let _ = remove_futex_entry(futexes_entry);
                 }
+                drop(futexes);
+                {
+                    let mut ctx = context::current_mut();
+                    ctx.wake = None;
+                    ctx.unblock_no_ipi();
+                }
+                return Err(Error::new(EAGAIN));
             }
+            drop(futexes);
 
             context::switch(token);
 
@@ -262,7 +265,6 @@ pub fn futex(
             let mut woken = 0;
 
             {
-                drop(addr_space_guard);
                 let mut futexes_map = FUTEXES.lock(token.token());
                 let (futexes_map, mut token) = futexes_map.token_split();
 
