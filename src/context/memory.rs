@@ -852,7 +852,7 @@ impl AddrSpace {
 
 pub struct AddrSpaceSwitchReadGuard {
     pub lock: RwLockReadGuard<'static, L5, AddrSpace>,
-    pub arc: Arc<AddrSpaceWrapper>,
+    pub arc: &'static Arc<AddrSpaceWrapper>,
 }
 
 impl AddrSpaceSwitchReadGuard {
@@ -863,25 +863,29 @@ impl AddrSpaceSwitchReadGuard {
         // SAFETY: we erase the lifetime of the guard, but caller keep it alive as long as it hold the arc.
         unsafe { core::mem::transmute(guard) }
     }
+    #[inline]
+    unsafe fn erase_lifetime_arc(arc: &Arc<AddrSpaceWrapper>) -> &'static Arc<AddrSpaceWrapper> {
+        // SAFETY: we erase the lifetime of the guard, but caller keep it alive as long as it hold the arc.
+        unsafe { core::mem::transmute(arc) }
+    }
     #[cfg_attr(feature = "busy_panic", track_caller)]
-    pub fn try_read<'a, LP: Lower<L5> + 'a>(
+    pub unsafe fn try_read<'a, LP: Lower<L5> + 'a>(
         arc: &Arc<AddrSpaceWrapper>,
         token: LockToken<'a, LP>,
     ) -> Option<Self> {
         let guard = arc.inner.try_read(token)?;
         let lock = unsafe { Self::erase_lifetime(guard) };
-        Some(Self {
-            lock,
-            arc: arc.clone(),
-        })
+        let arc = unsafe { Self::erase_lifetime_arc(arc) };
+        Some(Self { lock, arc })
     }
     #[cfg_attr(feature = "busy_panic", track_caller)]
-    pub fn read<'a, LP: Lower<L5> + 'a>(
-        arc: Arc<AddrSpaceWrapper>,
+    pub unsafe fn read<'a, LP: Lower<L5> + 'a>(
+        arc: &Arc<AddrSpaceWrapper>,
         token: LockToken<'a, LP>,
     ) -> Self {
         let guard = arc.inner.read(token);
         let lock = unsafe { Self::erase_lifetime(guard) };
+        let arc = unsafe { Self::erase_lifetime_arc(arc) };
         Self { lock, arc }
     }
 }

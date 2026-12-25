@@ -370,9 +370,16 @@ impl Context {
         addr_space: Option<(Arc<AddrSpaceWrapper>, LockToken<L4>)>,
     ) -> Option<Arc<AddrSpaceWrapper>> {
         let addr_space = if self.is_current_context() {
-            let new_guard =
-                addr_space.map(|(new, token)| AddrSpaceSwitchReadGuard::read(new, token));
-            unsafe { PercpuBlock::current().switch_addr_space(self.addr_space.as_ref(), new_guard) }
+            let (new_addrsp, token) = addr_space.unzip();
+            let new_guard = new_addrsp
+                .as_ref()
+                .zip(token)
+                .map(|(new, token)| unsafe { AddrSpaceSwitchReadGuard::read(new, token) });
+
+            unsafe {
+                PercpuBlock::current().switch_addr_space(self.addr_space.as_ref(), new_guard);
+            }
+            new_addrsp
         } else {
             addr_space.map(|(addr, _)| addr)
         };

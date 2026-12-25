@@ -184,7 +184,7 @@ impl PercpuBlock {
         &self,
         prev_addrsp: Option<&Arc<AddrSpaceWrapper>>,
         next_addrsp: Option<AddrSpaceSwitchReadGuard>,
-    ) -> Option<Arc<AddrSpaceWrapper>> {
+    ) {
         let retain_pgtbl = match (&prev_addrsp, &next_addrsp) {
             (Some(p), Some(n)) => Arc::ptr_eq(p, &n.arc),
             (Some(_), None) | (None, Some(_)) => false,
@@ -193,7 +193,7 @@ impl PercpuBlock {
 
         if retain_pgtbl {
             // If we are not switching to a different address space, we can simply return early.
-            return next_addrsp.map(|a| a.arc);
+            return;
         }
 
         if let Some(prev) = prev_addrsp {
@@ -220,14 +220,10 @@ impl PercpuBlock {
                     lock.table.utable.make_current();
                 }
                 drop(lock);
-                Some(arc)
             }
-            None => {
-                unsafe {
-                    crate::memory::RmmA::set_table(rmm::TableKind::User, empty_cr3());
-                }
-                None
-            }
+            None => unsafe {
+                crate::memory::RmmA::set_table(rmm::TableKind::User, empty_cr3());
+            },
         }
     }
     pub const fn init(cpu_id: LogicalCpuId) -> Self {

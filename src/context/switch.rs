@@ -483,10 +483,9 @@ fn schedule(
         NextContextResult::None => {
             if let Some(cur_guard) = cur_context_guard {
                 let next_address_space = match prev_context_guard.addr_space() {
-                    Ok(addrsp) => Some(AddrSpaceSwitchReadGuard::read(
-                        addrsp.clone(),
-                        token.token(),
-                    )),
+                    Ok(addrsp) => {
+                        Some(unsafe { AddrSpaceSwitchReadGuard::read(addrsp, token.token()) })
+                    }
                     Err(_) => None,
                 };
                 return ScheduleResult::Picked {
@@ -714,7 +713,9 @@ fn select_next_context(
             let mut best_addr_space = None;
             if let Some(addr_space) = &guard.addr_space {
                 let mut t = unsafe { CleanLockToken::new() };
-                if let Some(addr) = AddrSpaceSwitchReadGuard::try_read(addr_space, t.token()) {
+                if let Some(addr) =
+                    unsafe { AddrSpaceSwitchReadGuard::try_read(addr_space, t.token()) }
+                {
                     best_addr_space = Some(addr);
                 } else {
                     continue;
@@ -918,7 +919,7 @@ fn select_next_context(
                     let mut best_addr_space = None;
                     if let Some(addr_space) = &guard.addr_space {
                         let mut t = unsafe { CleanLockToken::new() };
-                        match AddrSpaceSwitchReadGuard::try_read(addr_space, t.token()) {
+                        match unsafe { AddrSpaceSwitchReadGuard::try_read(addr_space, t.token()) } {
                             Some(addr) => best_addr_space = Some(addr),
                             None => continue,
                         }
@@ -1127,7 +1128,9 @@ fn try_direct_switch_back(
 
     let addr_space = match next_guard.addr_space() {
         Ok(addrsp) => {
-            let Some(guard) = AddrSpaceSwitchReadGuard::try_read(addrsp, token.token()) else {
+            let Some(guard) =
+                (unsafe { AddrSpaceSwitchReadGuard::try_read(addrsp, token.token()) })
+            else {
                 return false;
             };
             Some(guard)
@@ -1213,7 +1216,9 @@ pub fn direct_switch_to(
 
     let addr_space = match next_context_guard.addr_space() {
         Ok(addrsp) => {
-            let Some(guard) = AddrSpaceSwitchReadGuard::try_read(addrsp, token.token()) else {
+            let Some(guard) =
+                (unsafe { AddrSpaceSwitchReadGuard::try_read(addrsp, token.token()) })
+            else {
                 drop(next_context_guard);
                 return switch_inner(percpu, schedule_time, token);
             };
@@ -1385,8 +1390,8 @@ struct WorkStealingCandidate {
     key: ContextQueueKey,
     weight: u64,
     context_ref: WeakContextRef,
-    guard: ArcContextLockWriteGuard,
     addr_space: Option<AddrSpaceSwitchReadGuard>,
+    guard: ArcContextLockWriteGuard,
 }
 
 /// Holds per-CPU state necessary for context switching.
