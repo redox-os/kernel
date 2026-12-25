@@ -350,11 +350,6 @@ impl UserInner {
 
                             maybe_eintr?;
 
-                            // We do not want to preempt between sending the
-                            // cancellation and blocking again where we might
-                            // miss a wakeup.
-                            let preempt = PreemptGuardL1::new();
-
                             states.sqes.push_back(Sqe {
                                 opcode: Opcode::Cancel as u8,
                                 sqe_flags: SqeFlags::ONEWAY,
@@ -420,13 +415,11 @@ impl UserInner {
         token: &mut CleanLockToken,
     ) -> Result<CaptureGuard<false, false>> {
         let dst_addr_space = {
-            Arc::clone(
-                self.context
-                    .upgrade()
-                    .ok_or(Error::new(ENODEV))?
-                    .read(token.token())
-                    .addr_space()?,
-            )
+            try_stop_context(
+                &self.context.upgrade().ok_or(Error::new(ENODEV))?,
+                token,
+                |c, _| c.addr_space().cloned(),
+            )?
         };
 
         let mut tail = BorrowedHtBuf::tail_locked(token.downgrade())?;
@@ -525,7 +518,7 @@ impl UserInner {
                         // Will bail below this code
                         Arc::clone(&cur_space_lock)
                     } else {
-                        Arc::clone(ctx.read(token.token()).addr_space()?)
+                        try_stop_context(&ctx, token, |c, _| c.addr_space().cloned())?
                     }
                 }
                 None => return Err(Error::new(ESRCH)),
@@ -816,7 +809,7 @@ impl UserInner {
         info!("REQUEST FMAP");
 
         {
-            let uid_gid = current_uid_gid(token);
+            let uid_gid = current_uid_gid();
             let mut states = self.states.lock(token.token());
             let (states, mut token) = states.token_split();
 
@@ -1096,13 +1089,11 @@ impl UserInner {
         }
 
         let src_address_space = {
-            Arc::clone(
-                self.context
-                    .upgrade()
-                    .ok_or(Error::new(ENODEV))?
-                    .read(token.token())
-                    .addr_space()?,
-            )
+            try_stop_context(
+                &self.context.upgrade().ok_or(Error::new(ENODEV))?,
+                token,
+                |c, _| c.addr_space().cloned(),
+            )?
         };
         if Arc::ptr_eq(&src_address_space, &dst_addr_space) {
             return Err(Error::new(EBUSY));
@@ -2090,7 +2081,7 @@ impl<const N: usize> Args for [usize; N] {
 fn uid_gid_hack_merge([uid, gid]: [u32; 2]) -> u64 {
     u64::from(uid) | (u64::from(gid) << 32)
 }
-fn current_uid_gid(token: &mut CleanLockToken) -> [u32; 2] {
+fn current_uid_gid() -> [u32; 2] {
     let p = context::current_ref();
     [p.euid, p.egid]
 }

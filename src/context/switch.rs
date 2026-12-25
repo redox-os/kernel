@@ -483,8 +483,22 @@ fn schedule(
         NextContextResult::CurrentContext => (cur_context_guard.take().unwrap(), None, true),
         NextContextResult::Other(guard, addr_space) => (guard, addr_space, false),
         NextContextResult::None => {
-            let ctx = cur_context_guard.unwrap_or(prev_context_guard);
-            let guard = maybe_release_guard(percpu, ctx);
+            if let Some(cur_guard) = cur_context_guard {
+                let next_address_space = match prev_context_guard.addr_space() {
+                    Ok(addrsp) => Some(AddrSpaceSwitchReadGuard::read(
+                        addrsp.clone(),
+                        token.token(),
+                    )),
+                    Err(_) => None,
+                };
+                return ScheduleResult::Picked {
+                    prev_sched_context: cur_guard,
+                    next_sched_context: prev_context_guard,
+                    next_address_space,
+                    schedule_time,
+                };
+            }
+            let guard = maybe_release_guard(percpu, prev_context_guard);
 
             unsafe { percpu.switch_internals.set_current_context(guard) };
             return ScheduleResult::AllContextsIdle;
@@ -712,7 +726,7 @@ fn select_next_context(
                     best_addr_space = Some(addr);
                 } else {
                     continue;
-                }
+                };
             }
             NextContextResult::Other(guard, best_addr_space)
         } else {
@@ -1104,6 +1118,9 @@ fn try_direct_switch_back(
     // False by the above ptr_eq check
     let next_is_current_context = false;
 
+    if next_guard.rwlock().set_wakeup_pending(false) {
+        next_guard.unblock_no_ipi();
+    }
     if next_guard.rwlock().is_stop_requested()
         || !matches!(
             update_runnable(
@@ -1190,6 +1207,9 @@ pub fn direct_switch_to(
         &next_context,
     );
 
+    if next_context_guard.rwlock().set_wakeup_pending(false) {
+        next_context_guard.unblock_no_ipi();
+    }
     if next_context_guard.rwlock().is_stop_requested()
         || !matches!(
             update_runnable(
@@ -1575,6 +1595,7 @@ mod tests {
 
         Arc::new(ContextLock::new(
             Context::new(None, Kstack::default()).unwrap(),
+            false,
         ))
     }
 
@@ -1608,8 +1629,8 @@ mod tests {
             cpu1.switch_internals
                 .set_current_context(prev_context_1.write_arc());
             (
-                cpu0.switch_internals.current_context().unwrap(),
-                cpu1.switch_internals.current_context().unwrap(),
+                cpu0.switch_internals.current_context_mut().unwrap(),
+                cpu1.switch_internals.current_context_mut().unwrap(),
             )
         };
         // force switch to other context
@@ -1639,15 +1660,10 @@ mod tests {
             assert!(task.queue_key.is_none());
             task.queue_key = Some(key);
         }
-        fn check_and_reset_steal(cpu0: &mut PercpuBlock) {
-            assert_eq!(
-                cpu0.switch_internals.steal_counter.load(Ordering::Relaxed),
-                1
-            );
+        fn check_and_reset_steal(cpu0: &core::sync::atomic::AtomicUsize) {
+            assert_eq!(cpu0.load(Ordering::Relaxed), 1);
             // need to be done to guarantee the cpu will do stealing
-            cpu0.switch_internals
-                .steal_counter
-                .store(0, Ordering::Relaxed);
+            cpu0.store(0, Ordering::Relaxed);
         }
 
         // q0 have empty queue
@@ -1679,7 +1695,7 @@ mod tests {
                 g.rwlock()
             )
         ));
-        check_and_reset_steal(cpu0);
+        check_and_reset_steal(&cpu0.switch_internals.steal_counter);
 
         // second test ---
 
@@ -1710,7 +1726,7 @@ mod tests {
             chosen,
             NextContextResult::Other(g, _) if Arc::ptr_eq(&tasks[0], g.rwlock())
         ));
-        check_and_reset_steal(cpu0);
+        check_and_reset_steal(&cpu0.switch_internals.steal_counter);
 
         // third test ---
 
@@ -1733,7 +1749,7 @@ mod tests {
             chosen,
             NextContextResult::Other(g, _) if Arc::ptr_eq(&tasks[2], g.rwlock())
         ));
-        check_and_reset_steal(cpu1);
+        check_and_reset_steal(&cpu1.switch_internals.steal_counter);
 
         // fourth test ---
 
@@ -1773,6 +1789,6 @@ mod tests {
             chosen,
             NextContextResult::Other(g, _) if Arc::ptr_eq(&tasks[3], g.rwlock())
         ));
-        check_and_reset_steal(cpu1);
+        check_and_reset_steal(&cpu1.switch_internals.steal_counter);
     }
 }

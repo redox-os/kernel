@@ -647,40 +647,6 @@ impl ContextLock {
         }
     }
 
-    pub fn read<'a, LP: Lower<L4> + 'a>(
-        self: &'a Arc<Self>,
-        mut token: LockToken<'a, LP>,
-    ) -> ContextReadGuard<'a> {
-        if crate::context::is_current(self) {
-            return ContextReadGuard::Current(
-                crate::context::current_ref(),
-                LockToken::downgraded(token),
-            );
-        }
-
-        let my_percpu = crate::percpu::PercpuBlock::current();
-        #[cfg(feature = "busy_panic")]
-        let mut i = crate::sync::ordered::DEADLOCK_SPIN_CAP;
-
-        loop {
-            match self.inner.try_read_err(token) {
-                Ok(guard) => return ContextReadGuard::Locked(guard),
-                Err(t) => token = t,
-            }
-
-            my_percpu.maybe_handle_tlb_shootdown();
-            core::hint::spin_loop();
-
-            #[cfg(feature = "busy_panic")]
-            {
-                i -= 1;
-                if i == 0 {
-                    panic!("Deadlock at write_context may have triggered");
-                }
-            }
-        }
-    }
-
     pub fn try_read<'a, LP: Lower<L4> + 'a>(
         self: &'a Arc<Self>,
         mut token: LockToken<'a, LP>,

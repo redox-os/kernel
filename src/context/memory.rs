@@ -887,13 +887,6 @@ impl AddrSpaceSwitchReadGuard {
         Self { lock, arc }
     }
 }
-impl Deref for AddrSpaceSwitchReadGuard {
-    type Target = RwLockReadGuard<'static, L5, AddrSpace>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.lock
-    }
-}
 
 #[derive(Debug)]
 pub struct UserGrants {
