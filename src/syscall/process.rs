@@ -9,10 +9,10 @@ use crate::{
         context::SyscallFrame,
         file::{FileDescription, FileDescriptor, InternalFlags, KernelSchemeRef},
         memory::{AddrSpace, AddrSpaceWrapper, Grant, PageSpan},
-        Context, ContextLock, ContextRef, ContextWriteGuard,
+        Context, ContextLock,
     },
     event,
-    sync::{CleanLockToken, RwLock, RwLockWriteGuard},
+    sync::{CleanLockToken, RwLock},
     syscall::flag::{EventFlags, O_CREAT, O_RDWR},
 };
 
@@ -34,9 +34,8 @@ use super::usercopy::UserSliceWo;
 /// SAFETY: Returns Never type, all things that implement `Drop` must be dropped manually before calling this to prevent memory leak.
 ///
 pub fn exit_this_context(excp: Option<syscall::Exception>, token: &mut CleanLockToken) -> ! {
-    let context_lock = Arc::clone(context::current_ref().rwlock());
     let context_files = { exit_context_pre(&mut context::current_mut()) };
-    exit_context(context_lock, context_files, token);
+    exit_context(context_files, token);
     exit_context_post(&mut context::current_mut(), excp);
     context::switch(token);
     unreachable!();
@@ -58,7 +57,6 @@ pub fn exit_context_pre(
 }
 
 pub fn exit_context(
-    context_lock: Arc<ContextLock>,
     (addrspace_opt, mut close_files, owner): (
         Option<AddrSpaceWrapper>,
         FdTbl,

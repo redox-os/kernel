@@ -9,7 +9,7 @@ use x86::{
 
 use crate::{
     arch::{
-        device::local_apic::{the_local_apic, ApicId},
+        device::local_apic::ApicId,
         gdt::ProcessorControlRegion,
         interrupt::{
             irq::{__generic_interrupts_end, __generic_interrupts_start},

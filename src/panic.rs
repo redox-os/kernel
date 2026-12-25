@@ -21,7 +21,6 @@ use crate::{
     },
     context, cpu_id,
     memory::KernelMapper,
-    sync::CleanLockToken,
     syscall::{self, usercopy::UserSliceRo},
 };
 

@@ -16,7 +16,7 @@ use syscall::MAX_CPU_COUNT;
 
 use crate::{
     context::memory::AddrSpaceWrapper,
-    cpu_set::{LogicalCpuId, LogicalCpuSet},
+    cpu_set::LogicalCpuId,
     cpu_stats::{CpuState, CpuStatsData},
     ipi::{ipi, IpiKind, IpiTarget},
     memory::{RmmA, RmmArch, TableKind},
@@ -265,7 +265,7 @@ pub fn init(token: &mut CleanLockToken, kstack: Kstack) {
     let mut context = Context::new(owner, kstack).expect("failed to create kmain context");
     let cpu_id = crate::cpu_id();
     (0..MAX_CPU_COUNT)
-        .map(|e| LogicalCpuId::new(e))
+        .map(LogicalCpuId::new)
         .for_each(|e| context.sched_affinity.atomic_clear(e));
     context.sched_affinity.atomic_set(cpu_id);
 
@@ -520,29 +520,6 @@ pub fn spawn(
     contexts_mut(token.downgrade()).insert(context_ref);
 
     Ok(context_lock)
-}
-
-/// A guard that disables preemption for a context while it is alive.
-///
-/// This guard is used to ensure that a sequence of operations is atomic with respect to preemption.
-/// It automatically re-enables preemption when dropped.
-///
-/// Because the guard must hold a mutable reference to the `CleanLockToken` to re-enable preemption
-/// in `Drop`, it consumes the token. The `token()` method allows re-borrowing the token for use
-/// within the guard's scope.
-pub struct PreemptGuardL1 {}
-
-impl PreemptGuardL1 {
-    pub fn new() -> PreemptGuardL1 {
-        current_mut().preempt_locks += 1;
-        PreemptGuardL1 {}
-    }
-}
-
-impl Drop for PreemptGuardL1 {
-    fn drop(&mut self) {
-        current_mut().preempt_locks -= 1;
-    }
 }
 
 pub fn get_contexts_stats(token: &mut CleanLockToken) -> [usize; 6] {

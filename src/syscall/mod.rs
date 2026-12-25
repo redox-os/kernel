@@ -4,7 +4,7 @@
 
 extern crate syscall;
 
-use syscall::O_FCNTL_MASK;
+use syscall::{RwFlags, O_FCNTL_MASK};
 
 pub use self::syscall::{
     data, error, flag, io, number, ptrace_event, EnvRegisters, FloatRegisters, IntRegisters,
@@ -16,7 +16,7 @@ use self::{
     data::{Map, TimeSpec},
     debug::{debug_end, debug_start},
     error::{Error, Result, EINVAL, ENOSYS},
-    flag::{CallFlags, EventFlags, MapFlags, RwFlags},
+    flag::{CallFlags, EventFlags, MapFlags},
     number::*,
     usercopy::UserSlice,
 };

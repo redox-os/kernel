@@ -9,8 +9,6 @@ use core::{
     sync::atomic::{AtomicU8, AtomicUsize, Ordering},
 };
 
-use alloc::sync::Arc;
-
 pub use kernel_mapper::KernelMapper;
 use spin::{once::Once, Mutex};
 use syscall::NumaMemoryPolicy;
@@ -1438,7 +1436,8 @@ pub fn page_fault_handler(
                     ctx_lock.status = context::Status::Runnable;
                     let files = crate::syscall::exit_context_pre(&mut ctx_lock);
                     crate::syscall::exit_context_post(&mut ctx_lock, None);
-                    crate::syscall::exit_context(ctx_lock.into_rwlock(), files, &mut token);
+                    drop(ctx_lock);
+                    crate::syscall::exit_context(files, &mut token);
                 }
                 Err(PfError::Segv | PfError::RecursionLimitExceeded) => break,
                 Err(PfError::NonfatalInternalError) => todo!(),

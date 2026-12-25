@@ -24,13 +24,12 @@ use crate::{
             handle_notify_files, AddrSpace, AddrSpaceWrapper, BorrowedFmapSource, Grant,
             GrantFileRef, MmapMode, PageSpan, UnmapVec, DANGLING,
         },
-        try_stop_context, unblock_context, wakeup_context, BorrowedHtBuf, ContextLock,
-        PreemptGuardL1, Status,
+        try_stop_context, unblock_context, BorrowedHtBuf, ContextLock, Status,
     },
     event,
     memory::{Frame, Page, VirtualAddress, PAGE_SIZE},
     scheme::SchemeId,
-    sync::{CleanLockToken, LockToken, Mutex, RwLock, WaitQueue, L1, L3},
+    sync::{CleanLockToken, LockToken, Mutex, RwLock, L1, L3},
     syscall::{
         data::{Map, StdFsCallMeta},
         error::*,
@@ -278,7 +277,7 @@ impl UserInner {
 
             {
                 let mut eintr_if_sigkill =
-                    |callee_responsible: &mut PageSpan, token: &mut LockToken<L1>| {
+                    |callee_responsible: &mut PageSpan, _token: &mut LockToken<L1>| {
                         // If SIGKILL was found without waiting for scheme, EINTR directly. In that
                         // case, data loss doesn't matter.
                         if context::current_ref().rwlock().is_kill_requested() {
@@ -422,7 +421,7 @@ impl UserInner {
             )?
         };
 
-        let mut tail = BorrowedHtBuf::tail_locked(token.downgrade())?;
+        let mut tail = BorrowedHtBuf::tail_locked()?;
         let tail_frame = tail.frame();
         if buf.len() > tail.buf().len() {
             return Err(Error::new(EINVAL));
@@ -562,7 +561,7 @@ impl UserInner {
 
         let head_buf_opt = if !head_part_of_buf.is_empty() {
             // FIXME: Signal context can probably recursively use head/tail.
-            let mut array = BorrowedHtBuf::head_locked(token.downgrade())?;
+            let mut array = BorrowedHtBuf::head_locked()?;
             if READ {
                 array.buf_mut()[..offset].fill(0_u8);
                 array.buf_mut()[offset + head_len..].fill(0_u8);
@@ -581,7 +580,7 @@ impl UserInner {
 
         let tail_buf_opt = if !tail_part_of_buf.is_empty() {
             // FIXME: Signal context can probably recursively use head/tail.
-            let mut array = BorrowedHtBuf::tail_locked(token.downgrade())?;
+            let mut array = BorrowedHtBuf::tail_locked()?;
 
             if READ {
                 let (to_copy, to_zero) = array.buf_mut().split_at_mut(tail_size);
@@ -736,7 +735,6 @@ impl UserInner {
         loop {
             {
                 let mut states = self.states.lock(token.token());
-                let (states, mut inner_token) = states.token_split();
 
                 if !states.sqes.is_empty() {
                     let (s1, s2) = states.sqes.as_slices();
@@ -1100,7 +1098,7 @@ impl UserInner {
         }
 
         let (ctx, desc) = {
-            let mut context = context::current_mut();
+            let context = context::current_ref();
             let mut files = context.files.read(token.token());
             let (files, mut token) = files.token_split();
             let desc = files.find_by_scheme(self.scheme_id, file, &mut token)?;

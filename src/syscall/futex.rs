@@ -270,10 +270,10 @@ pub fn futex(
                     let futexes = futexes_entry.get_mut();
                     // TODO: Use something like retain, once it is possible to tell it when to stop iterating...
                     while !futexes.is_empty() && woken < val {
-                        if let Some(ctx) = futexes[0].context_lock.upgrade() {
-                            if unblock_context(&ctx, &mut token.token().downgrade()) {
-                                woken += 1;
-                            }
+                        if let Some(ctx) = futexes[0].context_lock.upgrade()
+                            && unblock_context(&ctx, &mut token.token().downgrade())
+                        {
+                            woken += 1;
                         }
                         futexes.swap_remove(0);
                     }

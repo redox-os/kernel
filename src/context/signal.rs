@@ -1,7 +1,5 @@
 use core::sync::atomic::Ordering;
 
-use alloc::sync::Arc;
-
 use crate::{
     context::{self, Context},
     sync::CleanLockToken,

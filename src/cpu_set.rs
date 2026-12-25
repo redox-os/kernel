@@ -1,5 +1,4 @@
 use core::{
-    array,
     fmt::Display,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -34,9 +33,9 @@ impl LogicalCpuId {
     }
 }
 
-impl Into<u32> for LogicalCpuId {
-    fn into(self) -> u32 {
-        self.0
+impl From<LogicalCpuId> for u32 {
+    fn from(val: LogicalCpuId) -> Self {
+        val.0
     }
 }
 
@@ -146,6 +145,6 @@ pub type RawMask = [usize; CPU_SET_WORDS];
 
 impl From<CpuSet> for LogicalCpuSet {
     fn from(value: CpuSet) -> Self {
-        LogicalCpuSet(value.raw().map(|e| AtomicUsize::new(e)))
+        LogicalCpuSet(value.raw().map(AtomicUsize::new))
     }
 }

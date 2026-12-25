@@ -2,7 +2,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use core::{fmt::Write, num::NonZeroUsize, str};
+use core::{num::NonZeroUsize, str};
 
 use crate::{
     context::{
@@ -10,7 +10,6 @@ use crate::{
         memory::{AddrSpace, Grant, GrantFileRef, PageSpan, Provider},
     },
     memory::{Page, PAGE_SIZE},
-    scheme::SchemeId,
     sync::CleanLockToken,
     syscall::{
         error::Result,
@@ -121,12 +120,11 @@ fn inner_maps(fpath_user: UserSliceRw, token: &mut CleanLockToken) -> Result<Vec
 
                 if let Ok(path_len) =
                     scheme.kfpath(number, fpath_user.reinterpret_unchecked(), token)
+                    && fpath_user.copy_to_slice(&mut fpath_kernel).is_ok()
                 {
-                    if fpath_user.copy_to_slice(&mut fpath_kernel).is_ok() {
-                        path_str = core::str::from_utf8(&fpath_kernel[..path_len])
-                            .unwrap_or("?")
-                            .to_string();
-                    }
+                    path_str = core::str::from_utf8(&fpath_kernel[..path_len])
+                        .unwrap_or("?")
+                        .to_string();
                 }
             }
         }

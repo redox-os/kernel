@@ -868,7 +868,7 @@ impl AddrSpaceSwitchReadGuard {
     #[cfg_attr(feature = "busy_panic", track_caller)]
     pub fn try_read<'a, LP: Lower<L5> + 'a>(
         arc: &Arc<AddrSpaceWrapper>,
-        mut token: LockToken<'a, LP>,
+        token: LockToken<'a, LP>,
     ) -> Option<Self> {
         let guard = arc.inner.try_read(token)?;
         let lock = unsafe { Self::erase_lifetime(guard) };
@@ -2784,15 +2784,14 @@ impl<'a> PageFaultCtx<'a> {
             .table
             .utable
             .translate(self.faulting_page.start_address())
-        {
-            if match self.access {
+            && match self.access {
                 AccessMode::Read => true,
                 AccessMode::Write => cur_flags.has_write(),
                 AccessMode::InstrFetch => cur_flags.has_execute(),
-            } {
-                // already mapped
-                return Ok(Some(PageFlush::new(self.faulting_page.start_address())));
             }
+        {
+            // already mapped
+            return Ok(Some(PageFlush::new(self.faulting_page.start_address())));
         }
 
         let src_page = src_base.next_by(self.faulting_page.offset_from(grant_base));

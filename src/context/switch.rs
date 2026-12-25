@@ -65,7 +65,6 @@ fn update_runnable(
     cpu_id: LogicalCpuId,
     schedule_time: u128,
     next_is_current_sched: bool,
-    next_is_current_ctxt: bool,
 ) -> UpdateResult {
     // Ignore contexts that are currently scheduled, unless scheduled on the current hardware
     // thread.
@@ -372,7 +371,7 @@ fn schedule(
                         continue;
                     };
                     temp_guard = g;
-                    &mut *temp_guard
+                    &mut temp_guard
                 };
 
                 if let Some(wake) = wake_opt
@@ -690,13 +689,7 @@ fn select_next_context(
         };
 
         // next_is_current_sched is false by the above check
-        let sw = update_runnable(
-            guard,
-            cpu_id,
-            schedule_time,
-            next_is_current_sched,
-            next_is_current_ctxt,
-        );
+        let sw = update_runnable(guard, cpu_id, schedule_time, next_is_current_sched);
 
         if matches!(sw, UpdateResult::Blocked) {
             if guard.is_active {
@@ -1115,8 +1108,6 @@ fn try_direct_switch_back(
 
     // True by definition, as we pick sched_ctxt specifically to switch back to.
     let next_is_current_sched = true;
-    // False by the above ptr_eq check
-    let next_is_current_context = false;
 
     if next_guard.rwlock().set_wakeup_pending(false) {
         next_guard.unblock_no_ipi();
@@ -1128,7 +1119,6 @@ fn try_direct_switch_back(
                 percpu.cpu_id,
                 schedule_time,
                 next_is_current_sched,
-                next_is_current_context,
             ),
             UpdateResult::CanSwitch
         )
@@ -1194,9 +1184,6 @@ pub fn direct_switch_to(
         return switch_inner(percpu, schedule_time, token);
     };
 
-    // Always false by the Arc::ptr_eq check above
-    let next_is_current_ctxt = false;
-
     let next_is_current_sched = Arc::ptr_eq(
         percpu
             .switch_internals
@@ -1217,7 +1204,6 @@ pub fn direct_switch_to(
                 percpu.cpu_id,
                 schedule_time,
                 next_is_current_sched,
-                next_is_current_ctxt,
             ),
             UpdateResult::CanSwitch
         )
