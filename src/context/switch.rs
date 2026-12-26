@@ -23,7 +23,7 @@ use core::{
     cmp::Reverse,
     matches, mem,
     option::Option::{None, Some},
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 use smallvec::SmallVec;
 use spin::mutex::SpinMutex;
@@ -298,9 +298,8 @@ fn schedule(
         let mut timers = percpu.switch_internals.tmp_timers.borrow_mut();
         timers.clear();
         {
-            let mut run_queue = percpu.switch_internals.run_queue.lock();
             let split_key = (schedule_time.saturating_add(1), WeakContextRef(Weak::new()));
-
+            let mut run_queue = percpu.switch_internals.run_queue.lock();
             timers.extend(run_queue.timers.extract_if(..split_key, |_| true));
         }
 
@@ -402,10 +401,6 @@ fn schedule(
                 if !guard.is_active {
                     guard.is_active = true;
                     run_queue.total_weight += weight;
-                    percpu
-                        .switch_internals
-                        .total_weight
-                        .store(run_queue.total_weight, Ordering::Relaxed);
                 }
 
                 guard.vd = new_vtime + scaled_slice as u64;
@@ -428,7 +423,7 @@ fn schedule(
                 percpu
                     .switch_internals
                     .queue_len
-                    .store(run_queue.queue.len(), Ordering::Relaxed);
+                    .store(run_queue.queue.len(), Ordering::Release);
             }
         }
     }
@@ -689,10 +684,6 @@ fn select_next_context(
     }
 
     contexts_data.total_weight = contexts_data.total_weight.saturating_sub(weight_change);
-    percpu
-        .switch_internals
-        .total_weight
-        .store(contexts_data.total_weight, Ordering::Relaxed);
 
     for old_key in contexts_to_remove {
         contexts_data.queue.remove(&old_key);
@@ -700,7 +691,7 @@ fn select_next_context(
     percpu
         .switch_internals
         .queue_len
-        .store(contexts_data.queue.len(), Ordering::Relaxed);
+        .store(contexts_data.queue.len(), Ordering::Release);
 
     // No eligible context was found
     if !(prev_is_eligible || eligible_best.is_some()) && ineligible_min_vtime != u64::MAX {
@@ -750,7 +741,7 @@ fn select_next_context(
             percpu
                 .switch_internals
                 .queue_len
-                .store(contexts_data.queue.len(), Ordering::Relaxed);
+                .store(contexts_data.queue.len(), Ordering::Release);
         }
         final_winner = eligible_best;
     }
@@ -760,15 +751,13 @@ fn select_next_context(
         let num_cpu = crate::cpu_count();
         let curr_cpu = cpu_id.get();
 
-        let counter = percpu
-            .switch_internals
-            .steal_counter
-            .fetch_add(1, Ordering::Relaxed)
+        let counter = *percpu.switch_internals.steal_counter.borrow()
             % if is_idle && final_winner.is_none() {
                 2
             } else {
                 STEAL_INTERVAL
             };
+        *percpu.switch_internals.steal_counter.borrow_mut() += 1;
 
         let should_steal = counter == 0
           /* // disabled: causing livelock in webkit
@@ -802,18 +791,13 @@ fn select_next_context(
                     continue;
                 };
 
-                if !target_percpu
-                    .switch_internals
-                    .stealable
-                    .load(Ordering::Relaxed)
-                {
-                    continue;
-                }
-
                 let target_len = target_percpu
                     .switch_internals
                     .queue_len
-                    .load(Ordering::Relaxed);
+                    .load(Ordering::Acquire);
+                if target_len == 0 {
+                    continue;
+                }
 
                 let my_load = contexts_data.queue.len() + if !is_idle { 1 } else { 0 };
                 // target_len + 1 to account for running task
@@ -932,26 +916,12 @@ fn select_next_context(
 
                 percpu
                     .switch_internals
-                    .total_weight
-                    .store(contexts_data.total_weight, Ordering::Relaxed);
-                percpu
-                    .switch_internals
                     .queue_len
-                    .store(contexts_data.queue.len(), Ordering::Relaxed);
-
+                    .store(contexts_data.queue.len(), Ordering::Release);
                 target_percpu
                     .switch_internals
                     .queue_len
-                    .store(target_queue.queue.len(), Ordering::Relaxed);
-                target_percpu
-                    .switch_internals
-                    .total_weight
-                    .store(target_queue.total_weight, Ordering::Relaxed);
-                target_percpu
-                    .switch_internals
-                    .stealable
-                    .store(target_queue.is_stealable(), Ordering::Relaxed);
-
+                    .store(target_queue.queue.len(), Ordering::Release);
                 break;
             }
         }
@@ -997,29 +967,16 @@ fn select_next_context(
                 percpu
                     .switch_internals
                     .queue_len
-                    .store(contexts_data.queue.len(), Ordering::Relaxed);
+                    .store(contexts_data.queue.len(), Ordering::Release);
             }
-
-            percpu
-                .switch_internals
-                .stealable
-                .store(contexts_data.is_stealable(), Ordering::Relaxed);
 
             final_winner
         } else {
-            percpu
-                .switch_internals
-                .stealable
-                .store(contexts_data.is_stealable(), Ordering::Relaxed);
             NextContextResult::None
         }
     } else {
         let prev_is_dead = !is_idle && !prev_context_guard.status.is_runnable();
 
-        percpu
-            .switch_internals
-            .stealable
-            .store(contexts_data.is_stealable(), Ordering::Relaxed);
         drop(contexts_data);
 
         if (!was_idle || prev_is_dead) && !is_idle {
@@ -1371,11 +1328,8 @@ pub struct ContextSwitchPercpu {
 
     /// Run Queue
     pub(crate) run_queue: SpinMutex<RunContextData>,
-
-    pub(crate) stealable: AtomicBool,
     pub(crate) queue_len: AtomicUsize,
-    pub(crate) total_weight: AtomicU64,
-    pub(crate) steal_counter: AtomicUsize,
+    pub(crate) steal_counter: RefCell<usize>,
 }
 
 impl ContextSwitchPercpu {
@@ -1394,10 +1348,8 @@ impl ContextSwitchPercpu {
             tmp_timers: RefCell::new(Vec::new()),
             tmp_steal: RefCell::new(Vec::new()),
             run_queue: SpinMutex::new(RunContextData::new()),
-            stealable: AtomicBool::new(false),
             queue_len: AtomicUsize::new(0),
-            total_weight: AtomicU64::new(0),
-            steal_counter: AtomicUsize::new(0),
+            steal_counter: RefCell::new(0),
 
             #[cfg(feature = "profiling")]
             current_dbg_id: core::sync::atomic::AtomicU32::new(!0),
@@ -1475,10 +1427,6 @@ mod tests {
                 let idle_context = new_context();
                 cpu.switch_internals.set_idle_context(idle_context);
             }
-
-            cpu.switch_internals
-                .stealable
-                .store(true, Ordering::Relaxed);
 
             if i > 0 {
                 assert!(crate::publish_cpu(cpu.cpu_id));
@@ -1560,15 +1508,10 @@ mod tests {
             assert!(task.queue_key.is_none());
             task.queue_key = Some(key);
         }
-        fn check_and_reset_steal(cpu0: &mut PercpuBlock) {
-            assert_eq!(
-                cpu0.switch_internals.steal_counter.load(Ordering::Relaxed),
-                1
-            );
+        fn check_and_reset_steal(cpu0: &RefCell<usize>) {
+            assert_eq!(*cpu0.borrow(), 1);
             // need to be done to guarantee the cpu will do stealing
-            cpu0.switch_internals
-                .steal_counter
-                .store(0, Ordering::Relaxed);
+            *cpu0.borrow_mut() = 0;
         }
 
         // q0 have empty queue
@@ -1600,7 +1543,7 @@ mod tests {
                 g.rwlock()
             )
         ));
-        check_and_reset_steal(cpu0);
+        check_and_reset_steal(&cpu0.switch_internals.steal_counter);
 
         // second test ---
 
@@ -1631,7 +1574,7 @@ mod tests {
             chosen,
             NextContextResult::Other(g, _) if Arc::ptr_eq(&tasks[0], g.rwlock())
         ));
-        check_and_reset_steal(cpu0);
+        check_and_reset_steal(&cpu0.switch_internals.steal_counter);
 
         // third test ---
 
@@ -1654,7 +1597,7 @@ mod tests {
             chosen,
             NextContextResult::Other(g, _) if Arc::ptr_eq(&tasks[2], g.rwlock())
         ));
-        check_and_reset_steal(cpu1);
+        check_and_reset_steal(&cpu1.switch_internals.steal_counter);
 
         // fourth test ---
 
@@ -1694,6 +1637,6 @@ mod tests {
             chosen,
             NextContextResult::Other(g, _) if Arc::ptr_eq(&tasks[3], g.rwlock())
         ));
-        check_and_reset_steal(cpu1);
+        check_and_reset_steal(&cpu1.switch_internals.steal_counter);
     }
 }
