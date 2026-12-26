@@ -83,6 +83,19 @@ pub struct MadtLocalApic {
     pub flags: u32,
 }
 
+/// MADT Local x2APIC
+#[derive(Clone, Copy, Debug)]
+#[repr(C, packed)]
+pub struct MadtLocalX2Apic {
+    _reserved: u16,
+    /// Local x2APIC ID
+    pub id: u32,
+    /// Flags. 1 means that the processor is enabled
+    pub flags: u32,
+    /// Processor ID
+    pub processor: u32,
+}
+
 /// MADT I/O APIC
 #[derive(Clone, Copy, Debug)]
 #[repr(C, packed)]
@@ -156,6 +169,8 @@ pub enum MadtEntry {
     InvalidIoApic(usize),
     IntSrcOverride(&'static MadtIntSrcOverride),
     InvalidIntSrcOverride(usize),
+    LocalX2Apic(&'static MadtLocalX2Apic),
+    InvalidLocalX2Apic(usize),
     Gicc(&'static MadtGicc),
     InvalidGicc(usize),
     Gicd(&'static MadtGicd),
@@ -204,6 +219,16 @@ impl Iterator for MadtIter {
                             })
                         } else {
                             MadtEntry::InvalidIntSrcOverride(entry_len)
+                        }
+                    }
+                    0x9 => {
+                        if entry_len == size_of::<MadtLocalX2Apic>() + 2 {
+                            // SAFETY: the entry lies within the table, and its length was checked.
+                            MadtEntry::LocalX2Apic(unsafe {
+                                &*((self.sdt.data_address() + self.i + 2) as *const MadtLocalX2Apic)
+                            })
+                        } else {
+                            MadtEntry::InvalidLocalX2Apic(entry_len)
                         }
                     }
                     0xB => {
