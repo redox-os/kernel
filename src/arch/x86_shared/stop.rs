@@ -101,7 +101,7 @@ pub unsafe fn kstop(token: &mut CleanLockToken) -> ! {
         // Magic shutdown code for bochs and qemu (older versions).
         for c in "Shutdown".bytes() {
             let port = 0x8900;
-            println!("Shutdown with outb(0x{:X}, '{}')", port, c as char);
+            info!("Shutdown with outb(0x{:X}, '{}')", port, c as char);
             Pio::<u8>::new(port).write(c);
         }
 
@@ -109,12 +109,12 @@ pub unsafe fn kstop(token: &mut CleanLockToken) -> ! {
         {
             let port = 0x604;
             let data = 0x2000;
-            println!("Shutdown with outb(0x{:X}, 0x{:X})", port, data);
+            info!("Shutdown with outb(0x{:X}, 0x{:X})", port, data);
             Pio::<u16>::new(port).write(data);
         }
 
         // Magic code for VMWare. Also a hard lock.
-        println!("Shutdown with cli hlt");
+        warn!("Shutdown with cli hlt");
         loop {
             core::arch::asm!("cli; hlt");
         }

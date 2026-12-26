@@ -200,18 +200,18 @@ pub fn dump_info() {
         && let Some(memories) = NUMA_MEMORY.get()
         && let Some(nodes) = NUMA_NODES.get()
     {
-        println!(
+        info!(
             "Number of NUMA nodes: {}",
             nodes.iter().filter(|e| e.is_some()).count()
         );
         for i in 0..cpus.len() {
             if let Some(cpu) = cpus[i] {
-                println!("CPU {} : Node {}", i, cpu.get());
+                info!("CPU {} : Node {}", i, cpu.get());
             }
         }
         for i in 0..memories.len() {
             if let Some(ref memory) = memories[i] {
-                println!(
+                info!(
                     "Memory Block starting at address {:#x} of size {:#x} bytes : Node {}",
                     memory.start,
                     memory.length,
@@ -220,7 +220,7 @@ pub fn dump_info() {
             }
         }
     } else {
-        println!("Failed to determine NUMA topology");
+        info!("Failed to determine NUMA topology");
     }
 }
 

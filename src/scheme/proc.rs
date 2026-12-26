@@ -1053,7 +1053,7 @@ impl ContextHandle {
 
                     try_stop_context(context, token, |context, _| match context.regs_mut() {
                         None => {
-                            println!(
+                            warn!(
                                 "{}:{}: Couldn't read registers from stopped process",
                                 file!(),
                                 line!()
@@ -1452,7 +1452,7 @@ impl ContextHandle {
                         try_stop_context(context, token, |context, _| match context.regs() {
                             None => {
                                 assert!(!context.running, "try_stop_context is broken, clearly");
-                                println!(
+                                warn!(
                                     "{}:{}: Couldn't read registers from stopped process",
                                     file!(),
                                     line!()
