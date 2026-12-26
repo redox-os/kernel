@@ -105,7 +105,9 @@ pub unsafe fn early_init(bsp: bool) {
             let ymm_upper_offset = (use_avx && feature_info().has_avx()).then(|| {
                 xcr0 |= Xcr0::XCR0_AVX_STATE;
                 x86::controlregs::xcr0_write(xcr0);
-                info!("Enabling AVX");
+                if bsp {
+                    info!("Enabling AVX");
+                }
 
                 let state = ext_state_info
                     .iter()

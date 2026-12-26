@@ -172,7 +172,7 @@ pub(crate) fn kmain(bootstrap: Bootstrap, kmain_kstack: Kstack) -> ! {
     //Initialize global schemes, such as `acpi:`.
     scheme::init_globals();
 
-    debug!("BSP: {} CPUs", crate::cpu_count());
+    info!("BSP: {} CPUs", crate::cpu_count());
     debug!("Env: {:?}", ::core::str::from_utf8(bootstrap.env));
 
     BOOTSTRAP.call_once(|| bootstrap);
