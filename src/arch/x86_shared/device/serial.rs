@@ -24,7 +24,8 @@ pub unsafe fn init() {
         *COM1.lock() = SerialKind::Ns16550Pio(com1);
     }
     let mut com2 = SerialPort::<Pio<u8>>::new(0x2F8);
-    if com2.init().is_ok() {
+    // COM2 is often missing and one read usually rules it out before the loopback test.
+    if com2.is_present() && com2.init().is_ok() {
         *COM2.lock() = SerialKind::Ns16550Pio(com2);
     }
 
