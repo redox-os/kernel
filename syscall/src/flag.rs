@@ -510,6 +510,30 @@ bitflags! {
     }
 }
 
+/// Metadata and wire-format specification for [`StdFsCallKind`].
+///
+/// Each variant maps to a `std_fs_call` operation with the following descriptor count,
+/// metadata arguments (`arg1`, `arg2`), payload layout, and transfer direction:
+///
+/// | kind | name | fds | arg1 | arg2 | payload | direction |
+/// | --- | --- | --- | --- | --- | --- | --- |
+/// | 1 | `Fchmod` | 1 | `new_mode` | RSVDZ | N/A | N/A |
+/// | 2 | `Fchown` | 1 | `new_uid` (lo), `new_gid` (hi) | RSVDZ | N/A | N/A |
+/// | 3 | `Getdents` | 1 | `opaque_offset` | `header_size` | `buffer` | to client |
+/// | 4 | `Fstat` | 1 | RSVDZ (buf size/version) | RSVDZ | `buffer` | to client |
+/// | 5 | `Fstatvfs` | 1 | RSVDZ (buf size/version) | RSVDZ | `buffer` | to client |
+/// | 6 | `Fsync` | 1 | `flags` (e.g., `fdatasync`) | RSVDZ | N/A | N/A |
+/// | 7 | `Ftruncate` | 1 | `new_size` | RSVDZ | N/A | N/A |
+/// | 8 | `Futimens` | 1 | RSVDZ | RSVDZ | `times` | to server |
+/// | 9 | *(reserved)* | - | - | - | - | - |
+/// | 10 | `Unlinkat` | 1 | `flags` (e.g., `AT_REMOVEDIR`) | RSVDZ | `utf8 path` | to server |
+/// | 11 | `Relpathat` | 2 | RSVDZ | RSVDZ | `utf8 path` | to client |
+/// | 12 | `Lock` | 1 | `start` (63 bits) \| `owner_fd` (MSB) | `len` (63 bits) \| `excl` (MSB) | N/A | N/A |
+/// | 13 | `Unlock` | 1 | `start` (63 bits) \| `owner_fd` (MSB) | `len` | N/A | N/A |
+/// | 14 | `GetLock` | 1 | `start` (63 bits) \| `owner_fd` (MSB) | `len` (63 bits) \| `excl` (MSB) | `[u64; 2]` (`start`, `len` (63 bits) \| `excl` (MSB)) | to client |
+/// | 15 | `Frenameat` | 2 | `flags` (e.g., `RENAME_NOREPLACE`) | RSVDZ | `utf8 path + '\0' + utf8 path` | to server |
+/// | 16 | `Flinkat` | 2 | `flags` (e.g., `AT_SYMLINK_FOLLOW`) | RSVDZ | `utf8 path` | to server |
+/// | 17 | `Symlinkat` | 1 | RSVDZ | RSVDZ | `utf8 path + '\0' + utf8 path` | to server |
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum StdFsCallKind {
@@ -530,9 +554,16 @@ pub enum StdFsCallKind {
     GetLock = 14,
     Frenameat = 15,
     Flinkat = 16,
+    Symlinkat = 17,
+
+    #[doc(hidden)]
+    _MaxSentinel,
 }
 
 impl StdFsCallKind {
+    pub const fn max() -> u8 {
+        (Self::_MaxSentinel as u8) - 1
+    }
     pub fn try_from_raw(raw: u8) -> Option<Self> {
         use StdFsCallKind::*;
 
@@ -554,6 +585,7 @@ impl StdFsCallKind {
             14 => GetLock,
             15 => Frenameat,
             16 => Flinkat,
+            17 => Symlinkat,
             _ => return None,
         })
     }
