@@ -85,7 +85,7 @@ fn userspace_acpi_shutdown(token: &mut CleanLockToken) {
         let _ = context::switch(token);
 
         let current = time::monotonic(token);
-        if current - initial > time::NANOS_PER_SEC {
+        if current.saturating_sub(initial) > time::NANOS_PER_SEC {
             info!("Timeout reached, thus falling back to other shutdown methods.");
             return;
         }
