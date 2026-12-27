@@ -533,8 +533,8 @@ bitflags! {
 /// | 12 | `Lock` | 1 | `start` (63 bits) \| `owner_fd` (MSB) | `len` (63 bits) \| `excl` (MSB) | N/A | N/A |
 /// | 13 | `Unlock` | 1 | `start` (63 bits) \| `owner_fd` (MSB) | `len` | N/A | N/A |
 /// | 14 | `GetLock` | 1 | `start` (63 bits) \| `owner_fd` (MSB) | `len` (63 bits) \| `excl` (MSB) | `[u64; 2]` (`start`, `len` (63 bits) \| `excl` (MSB)) | to client |
-/// | 15 | `Frenameat` | 2 | `flags` (e.g., `RENAME_NOREPLACE`) | RSVDZ | `utf8 path + '\0' + utf8 path` | to server |
-/// | 16 | `Flinkat` | 2 | `flags` (e.g., `AT_SYMLINK_FOLLOW`) | RSVDZ | `utf8 path` | to server |
+/// | 15 | `Renameat` | 2 | `flags` (e.g., `RENAME_NOREPLACE`) | RSVDZ | `utf8 path + '\0' + utf8 path` | to server |
+/// | 16 | `Linkat` | 2 | `flags` (e.g., `AT_SYMLINK_FOLLOW`) | RSVDZ | `utf8 path` | to server |
 /// | 17 | `Symlinkat` | 1 | RSVDZ | RSVDZ | `utf8 path + '\0' + utf8 path` | to server |
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -554,8 +554,8 @@ pub enum StdFsCallKind {
     Lock = 12,
     Unlock = 13,
     GetLock = 14,
-    Frenameat = 15,
-    Flinkat = 16,
+    Renameat = 15,
+    Linkat = 16,
     Symlinkat = 17,
 
     #[doc(hidden)]
@@ -585,8 +585,8 @@ impl StdFsCallKind {
             12 => Lock,
             13 => Unlock,
             14 => GetLock,
-            15 => Frenameat,
-            16 => Flinkat,
+            15 => Renameat,
+            16 => Linkat,
             17 => Symlinkat,
             _ => return None,
         })
