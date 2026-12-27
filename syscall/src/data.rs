@@ -494,6 +494,8 @@ pub struct NewFdParams {
     pub number: usize,
     pub flags: usize,
     pub internal_flags: u8,
+    pub fd_type: FdType,
+    pub cap_rights: CapRights,
 }
 
 #[repr(u8)]
