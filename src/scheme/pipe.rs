@@ -8,7 +8,7 @@ use hashbrown::{hash_map::DefaultHashBuilder, HashMap};
 use crate::{
     context::{
         context::bulk_insert_fds,
-        file::{InternalFlags, LockedFileDescription},
+        file::{FileDescriptor, InternalFlags, LockedFileDescription},
     },
     event,
     sync::{CleanLockToken, Mutex, RwLock, WaitCondition, L1},
@@ -401,7 +401,7 @@ impl KernelScheme for PipeScheme {
     fn kfdwrite(
         &self,
         id: usize,
-        mut descs: Vec<Arc<LockedFileDescription>>,
+        mut fds: Vec<FileDescriptor>,
         _flags: CallFlags,
         _metadata: &[u64],
         token: &mut CleanLockToken,
@@ -425,15 +425,15 @@ impl KernelScheme for PipeScheme {
             if !pipe.reader_is_alive.load(Ordering::Relaxed) {
                 return Err(Error::new(EPIPE));
             }
-            if descs.is_empty() {
+            if fds.is_empty() {
                 return Ok(0);
             }
 
             let before_len = vec.len();
 
-            for desc in descs.drain(..) {
+            for fd in fds.drain(..) {
                 if vec.len() < crate::context::CONTEXT_MAX_FILES {
-                    vec.push_back(desc);
+                    vec.push_back(fd);
                 } else {
                     break;
                 }
@@ -527,5 +527,5 @@ pub struct Pipe {
     reader_is_alive: AtomicBool, // starts set, unset when reader closes
     writer_is_alive: AtomicBool, // starts set, unset when writer closes
     has_run_dup: AtomicBool,
-    fd_queue: Mutex<L1, VecDeque<Arc<LockedFileDescription>>>,
+    fd_queue: Mutex<L1, VecDeque<FileDescriptor>>,
 }

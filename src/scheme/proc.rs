@@ -864,11 +864,12 @@ impl KernelScheme for ProcScheme {
                             let read_lock = addrspace.acquire_read(token.downgrade());
                             let (_, info) =
                                 read_lock.grants.contains(page).ok_or(Error::new(EINVAL))?;
-                            return Ok(OpenResult::External(
-                                info.file_ref()
+                            return Ok(OpenResult::External(context::file::FileDescriptor {
+                                description: info
+                                    .file_ref()
                                     .map(|r| Arc::clone(&r.description))
                                     .ok_or(Error::new(EBADF))?,
-                            ));
+                            }));
                         }
 
                         _ => return Err(Error::new(EINVAL)),
@@ -885,7 +886,7 @@ impl KernelScheme for ProcScheme {
     fn kfdwrite(
         &self,
         id: usize,
-        descs: Vec<Arc<context::file::LockedFileDescription>>,
+        fds: Vec<context::file::FileDescriptor>,
         _flags: CallFlags,
         metadata: &[u64],
         token: &mut CleanLockToken,
@@ -914,15 +915,13 @@ impl KernelScheme for ProcScheme {
             file.close(token)?;
         }
 
-        let file = descs.first().unwrap();
+        let file = fds.first().unwrap();
         let mut context = context.write(token.token());
         let (context, mut token) = context.token_split();
         context
             .insert_file(
                 FileHandle(usize::try_from(*target_fd).map_err(|_| Error::new(EBADFD))?),
-                context::file::FileDescriptor {
-                    description: file.clone(),
-                },
+                file.clone(),
                 &mut token,
             )
             .ok_or(Error::new(EMFILE))?;

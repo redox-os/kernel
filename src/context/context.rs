@@ -901,21 +901,17 @@ impl FdTbl {
 }
 
 pub fn bulk_insert_fds(
-    descriptions: Vec<Arc<LockedFileDescription>>,
+    files: Vec<FileDescriptor>,
     payload: UserSliceRw,
     token: &mut LockToken<L1>,
 ) -> Result<usize> {
-    let cnt = descriptions.len();
+    let cnt = files.len();
     if payload.len() != cnt * size_of::<usize>() {
         return Err(Error::new(EINVAL));
     }
-    if descriptions.is_empty() {
+    if files.is_empty() {
         return Ok(0);
     }
-    let files = descriptions
-        .into_iter()
-        .map(|description| FileDescriptor { description })
-        .collect::<Vec<_>>();
     let handles: Vec<FileHandle> = payload
         .usizes()
         .map(|res| res.map(FileHandle::from))

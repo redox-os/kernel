@@ -25,7 +25,9 @@ use syscall::{
 use crate::{
     context::{
         self,
-        file::{FileDescription, InternalFlags, KernelSchemeRef, LockedFileDescription},
+        file::{
+            FileDescription, FileDescriptor, InternalFlags, KernelSchemeRef, LockedFileDescription,
+        },
         memory::AddrSpaceWrapper,
         ContextLock,
     },
@@ -306,16 +308,16 @@ impl KernelScheme for SchemeList {
         if let Some(inner) = inner_opt {
             let params = unsafe { user_buf.read_exact::<NewFdParams>()? };
 
-            return Ok(OpenResult::External(Arc::new(RwLock::new(
-                FileDescription {
+            return Ok(OpenResult::External(FileDescriptor {
+                description: Arc::new(RwLock::new(FileDescription {
                     scheme_ref: KernelSchemeRef::User(inner),
                     number: params.number,
                     offset: params.offset,
                     flags: params.flags as u32,
                     internal_flags: InternalFlags::from_extra0(params.internal_flags)
                         .ok_or(Error::new(EINVAL))?,
-                },
-            ))));
+                })),
+            }));
         }
 
         const EXPECTED: &[u8] = b"create-scheme";
@@ -452,13 +454,13 @@ impl KernelScheme for SchemeList {
     fn kfdwrite(
         &self,
         id: usize,
-        descs: Vec<Arc<LockedFileDescription>>,
+        fds: Vec<FileDescriptor>,
         flags: CallFlags,
         metadata: &[u64],
         token: &mut CleanLockToken,
     ) -> Result<usize> {
         match self.get_user_inner(id, token) {
-            Some(inner) => inner.call_fdwrite(descs, flags, metadata, token),
+            Some(inner) => inner.call_fdwrite(fds, flags, metadata, token),
             None => Err(Error::new(EBADF)),
         }
     }
@@ -761,7 +763,7 @@ pub trait KernelScheme: Send + Sync + 'static {
     fn kfdwrite(
         &self,
         id: usize,
-        descs: Vec<Arc<LockedFileDescription>>,
+        fds: Vec<FileDescriptor>,
         flags: CallFlags,
         metadata: &[u64],
         token: &mut CleanLockToken,
@@ -833,7 +835,7 @@ pub trait KernelScheme: Send + Sync + 'static {
 #[derive(Debug)]
 pub enum OpenResult {
     SchemeLocal(usize, InternalFlags),
-    External(Arc<LockedFileDescription>),
+    External(FileDescriptor),
 }
 pub struct CallerCtx {
     pub pid: usize,

@@ -56,7 +56,7 @@ pub struct UserInner {
 enum State {
     Waiting {
         context: Weak<ContextLock>,
-        fds: Vec<Arc<LockedFileDescription>>,
+        fds: Vec<FileDescriptor>,
         callee_responsible: PageSpan,
         canceling: bool,
     },
@@ -69,7 +69,7 @@ enum State {
 enum Response {
     Regular(Result<usize>, u8, bool),
     Fd(Arc<LockedFileDescription>),
-    MultipleFds(Option<Vec<Arc<LockedFileDescription>>>),
+    MultipleFds(Option<Vec<FileDescriptor>>),
 }
 
 impl Response {
@@ -193,7 +193,7 @@ impl UserInner {
     fn call(
         &self,
         ctx: CallerCtx,
-        fds: Vec<Arc<LockedFileDescription>>,
+        fds: Vec<FileDescriptor>,
         opcode: Opcode,
         args: impl Args,
         caller_responsible: &mut PageSpan,
@@ -230,7 +230,7 @@ impl UserInner {
 
     fn call_inner(
         &self,
-        fds: Vec<Arc<LockedFileDescription>>,
+        fds: Vec<FileDescriptor>,
         mut sqe: Sqe,
         caller_responsible: &mut PageSpan,
         token: &mut CleanLockToken,
@@ -886,7 +886,7 @@ impl UserInner {
                 flags: _,
                 dst_fd_or_ptr,
             } => {
-                let description = {
+                let fd = {
                     match self
                         .states
                         .lock(token.token())
@@ -908,11 +908,7 @@ impl UserInner {
                 let current_lock = context::current();
                 let mut current = current_lock.read(token.token());
                 let (context, mut token) = current.token_split();
-                context.insert_file(
-                    FileHandle::from(dst_fd_or_ptr),
-                    FileDescriptor { description },
-                    &mut token,
-                );
+                context.insert_file(FileHandle::from(dst_fd_or_ptr), fd, &mut token);
             }
             ParsedCqe::ProvideMmap {
                 tag,
@@ -1039,7 +1035,7 @@ impl UserInner {
                         } else {
                             to_close = fds
                                 .into_iter()
-                                .filter_map(|f| Arc::try_unwrap(f).ok())
+                                .filter_map(|f| Arc::try_unwrap(f.description).ok())
                                 .map(RwLock::into_inner)
                                 .collect();
                         }
@@ -1220,7 +1216,7 @@ impl UserInner {
 
     pub fn call_fdwrite(
         &self,
-        descs: Vec<Arc<LockedFileDescription>>,
+        fds: Vec<FileDescriptor>,
         flags: CallFlags,
         metadata: &[u64],
         token: &mut CleanLockToken,
@@ -1244,7 +1240,7 @@ impl UserInner {
                 if flags.contains(CallFlags::FD_CLONE) {
                     movefd_flags |= FmoveFdFlags::CLONE;
                 }
-                self.handle_movefd(descs, metadata[1] as usize, movefd_flags, token)
+                self.handle_movefd(fds, metadata[1] as usize, movefd_flags, token)
             }
             _ => Err(Error::new(EINVAL)),
         }
@@ -1252,12 +1248,12 @@ impl UserInner {
 
     fn handle_movefd(
         &self,
-        descs: Vec<Arc<LockedFileDescription>>,
+        target_fds: Vec<FileDescriptor>,
         request_id: usize,
         _flags: FmoveFdFlags,
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        let num_fds = descs.len();
+        let num_fds = target_fds.len();
         match self
             .states
             .lock(token.token())
@@ -1265,7 +1261,7 @@ impl UserInner {
             .get_mut(request_id)
             .ok_or(Error::new(EINVAL))?
         {
-            &mut State::Waiting { ref mut fds, .. } => *fds = descs,
+            &mut State::Waiting { ref mut fds, .. } => *fds = target_fds,
             _ => return Err(Error::new(ENOENT)),
         };
 
@@ -1548,7 +1544,7 @@ impl KernelScheme for UserScheme {
                     InternalFlags::from_extra0(fl).ok_or(Error::new(EINVAL))?,
                 )
             }),
-            Response::Fd(desc) => Ok(OpenResult::External(desc)),
+            Response::Fd(description) => Ok(OpenResult::External(FileDescriptor { description })),
             Response::MultipleFds(_) => Err(Error::new(EIO)),
         }
     }
@@ -1735,7 +1731,7 @@ impl KernelScheme for UserScheme {
                     InternalFlags::from_extra0(fl).ok_or(Error::new(EINVAL))?,
                 )
             }),
-            Response::Fd(desc) => Ok(OpenResult::External(desc)),
+            Response::Fd(description) => Ok(OpenResult::External(FileDescriptor { description })),
             Response::MultipleFds(_) => Err(Error::new(EIO)),
         }
     }
@@ -1983,7 +1979,7 @@ impl KernelScheme for UserScheme {
     fn kfdwrite(
         &self,
         number: usize,
-        descs: Vec<Arc<LockedFileDescription>>,
+        fds: Vec<FileDescriptor>,
         flags: CallFlags,
         metadata: &[u64],
         token: &mut CleanLockToken,
@@ -1996,11 +1992,11 @@ impl KernelScheme for UserScheme {
         }
 
         let ctx = { context::current().read(token.token()).caller_ctx() };
-        let len = descs.len();
+        let len = fds.len();
         inner
             .call(
                 ctx,
-                descs,
+                fds,
                 Opcode::Sendfd,
                 [
                     number,

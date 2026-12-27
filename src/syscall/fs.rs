@@ -90,7 +90,7 @@ pub fn openat_into(
         Ok((caller_ctx, desc.scheme_ref.upgrade()?, desc.number))
     })?;
 
-    let new_description = {
+    let fd = {
         let res = scheme.kopenat(
             number,
             StrOrBytes::from_str(&path_buf),
@@ -101,28 +101,22 @@ pub fn openat_into(
         );
 
         match res? {
-            OpenResult::SchemeLocal(number, internal_flags) => {
-                Arc::new(RwLock::new(FileDescription {
+            OpenResult::SchemeLocal(number, internal_flags) => FileDescriptor {
+                description: Arc::new(RwLock::new(FileDescription {
                     offset: 0,
                     internal_flags,
                     scheme_ref: scheme.downgrade(),
                     number,
                     flags: flags as u32,
-                }))
-            }
+                })),
+            },
             OpenResult::External(desc) => desc,
         }
     };
 
     with_current_ctx(token, |context, token| {
         context
-            .insert_file(
-                new_fd,
-                FileDescriptor {
-                    description: new_description,
-                },
-                token,
-            )
+            .insert_file(new_fd, fd, token)
             .ok_or(Error::new(EEXIST))
     })
 }
@@ -153,20 +147,18 @@ fn duplicate_file(
     let (number, flags) = (description.number, description.flags);
     drop(description);
 
-    let new_description = match scheme.kdup(number, user_buf, caller_ctx, token)? {
-        OpenResult::SchemeLocal(number, internal_flags) => Arc::new(RwLock::new(FileDescription {
-            offset: 0,
-            internal_flags,
-            scheme_ref: scheme.downgrade(),
-            number,
-            flags,
-        })),
-        OpenResult::External(desc) => desc,
-    };
-
-    Ok(FileDescriptor {
-        description: new_description,
-    })
+    match scheme.kdup(number, user_buf, caller_ctx, token)? {
+        OpenResult::SchemeLocal(number, internal_flags) => Ok(FileDescriptor {
+            description: Arc::new(RwLock::new(FileDescription {
+                offset: 0,
+                internal_flags,
+                scheme_ref: scheme.downgrade(),
+                number,
+                flags,
+            })),
+        }),
+        OpenResult::External(desc) => Ok(desc),
+    }
 }
 
 /// Duplicate file descriptor to specified index
@@ -314,7 +306,7 @@ fn call_fdwrite(
     let len = fds.len();
 
     // TODO: Ensure deadlocks can't happen
-    let (scheme, number, descs_to_send) = {
+    let (scheme, number, fds_to_send) = {
         let (scheme, number) = with_current_ctx(token, |context, token| {
             let file_descriptor = context.get_file(fd, token).ok_or(Error::new(EBADF))?;
             let desc = file_descriptor.description.read(token.token());
@@ -329,10 +321,7 @@ fn call_fdwrite(
                     context.bulk_get_files(&fds, token)
                 } else {
                     context.bulk_remove_files(&fds, token)
-                }?
-                .into_iter()
-                .map(|f| f.description)
-                .collect(),
+                }?,
             ))
         })?
     };
@@ -341,8 +330,8 @@ fn call_fdwrite(
     //  either in the current file table or in other file tables, regardless of whether EXCLUSIVE is
     //  requested.
     let flags_to_scheme = if flags.contains(CallFlags::FD_EXCLUSIVE) {
-        for desc in &descs_to_send {
-            if Arc::strong_count(desc) > 1 {
+        for fd in &fds_to_send {
+            if Arc::strong_count(&fd.description) > 1 {
                 return Err(Error::new(EBUSY));
             }
         }
@@ -352,7 +341,7 @@ fn call_fdwrite(
         CallFlags::empty()
     };
 
-    scheme.kfdwrite(number, descs_to_send, flags_to_scheme, metadata, token)?;
+    scheme.kfdwrite(number, fds_to_send, flags_to_scheme, metadata, token)?;
 
     Ok(len)
 }
