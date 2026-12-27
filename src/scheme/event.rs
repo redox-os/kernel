@@ -1,13 +1,14 @@
 use alloc::sync::Arc;
-use syscall::{EventFlags, O_NONBLOCK};
 
 use crate::{
     context::file::InternalFlags,
     event::{next_queue_id, queues, queues_mut, unregister_queue, EventQueue, EventQueueId},
+    scheme::FdArg,
     sync::CleanLockToken,
     syscall::{
-        data::Event,
+        data::{Event, FdType},
         error::*,
+        flag::{CapRights, EventFlags, O_NONBLOCK},
         usercopy::{UserSliceRo, UserSliceRw, UserSliceWo},
     },
 };
@@ -24,25 +25,31 @@ impl KernelScheme for EventScheme {
     }
     fn kopenat(
         &self,
-        id: usize,
+        id: FdArg,
         _user_buf: StrOrBytes,
         _flags: usize,
         _fcntl_flags: u32,
         _ctx: CallerCtx,
         token: &mut CleanLockToken,
     ) -> Result<OpenResult> {
+        let id = id.fd;
         if id != SCHEME_ROOT_ID {
             return Err(Error::new(EACCES));
         }
         let id = next_queue_id();
         queues_mut(token.token()).insert(id, Arc::new(EventQueue::new(id)));
 
-        Ok(OpenResult::SchemeLocal(id.get(), InternalFlags::empty()))
+        Ok(OpenResult::SchemeLocal(
+            id.get(),
+            InternalFlags::empty(),
+            CapRights::ALL,
+            FdType::default(),
+        ))
     }
 
     fn kcall(
         &self,
-        fds: &[usize],
+        fds: &[FdArg],
         payload: UserSliceRw,
         _flags: syscall::CallFlags,
         metadata: &[u64],
@@ -52,7 +59,7 @@ impl KernelScheme for EventScheme {
             return Err(Error::new(EINVAL));
         }
 
-        let id = EventQueueId::from(fds[0]);
+        let id = EventQueueId::from(fds[0].fd);
         let queue = {
             let handles = queues(token.token());
             let handle = handles.get(&id).ok_or(Error::new(EBADF))?;

@@ -1,16 +1,20 @@
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use syscall::{data::GlobalSchemes, CallFlags};
+use syscall::{
+    data::{FdType, GlobalSchemes},
+    CallFlags, CapRights,
+};
 
 use hashbrown::{hash_map::DefaultHashBuilder, HashMap};
 
 use crate::{
     context::{
         context::bulk_insert_fds,
-        file::{FileDescriptor, InternalFlags, LockedFileDescription},
+        file::{FileDescriptor, InternalFlags},
     },
     event,
+    scheme::FdArg,
     sync::{CleanLockToken, Mutex, RwLock, WaitCondition, L1},
     syscall::{
         data::Stat,
@@ -205,17 +209,20 @@ impl KernelScheme for PipeScheme {
         Ok(OpenResult::SchemeLocal(
             key | WRITE_NOT_READ_BIT,
             InternalFlags::empty(),
+            CapRights::ALL,
+            FdType::default(),
         ))
     }
     fn kopenat(
         &self,
-        id: usize,
+        id: FdArg,
         user_buf: StrOrBytes,
         _flags: usize,
         _fcntl_flags: u32,
         _ctx: CallerCtx,
         token: &mut CleanLockToken,
     ) -> Result<OpenResult> {
+        let id = id.fd;
         let (_, key) = from_raw_id(id);
 
         {
@@ -236,6 +243,8 @@ impl KernelScheme for PipeScheme {
                 return Ok(OpenResult::SchemeLocal(
                     key | WRITE_NOT_READ_BIT,
                     InternalFlags::empty(),
+                    CapRights::ALL,
+                    FdType::default(),
                 ));
             } else {
                 return Err(Error::new(EBADF));
@@ -248,14 +257,24 @@ impl KernelScheme for PipeScheme {
             "scheme-root" => {
                 let id = PIPE_NEXT_ID.fetch_add(2, Ordering::Relaxed);
                 PIPES.write(token.token()).insert(id, Handle::SchemeRoot);
-                return Ok(OpenResult::SchemeLocal(id, InternalFlags::empty()));
+                return Ok(OpenResult::SchemeLocal(
+                    id,
+                    InternalFlags::empty(),
+                    CapRights::ALL,
+                    FdType::default(),
+                ));
             }
             _ => return Err(Error::new(ENOENT)),
         };
 
         let (read_id, _) = pipe(token)?;
 
-        Ok(OpenResult::SchemeLocal(read_id, InternalFlags::empty()))
+        Ok(OpenResult::SchemeLocal(
+            read_id,
+            InternalFlags::empty(),
+            CapRights::ALL,
+            FdType::default(),
+        ))
     }
 
     fn kread(
@@ -400,13 +419,13 @@ impl KernelScheme for PipeScheme {
     }
     fn kfdwrite(
         &self,
-        id: usize,
+        id: FdArg,
         mut fds: Vec<FileDescriptor>,
         _flags: CallFlags,
         _metadata: &[u64],
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        let (is_write_not_read, key) = from_raw_id(id);
+        let (is_write_not_read, key) = from_raw_id(id.fd);
 
         if !is_write_not_read {
             return Err(Error::new(EBADF));
@@ -463,13 +482,13 @@ impl KernelScheme for PipeScheme {
     }
     fn kfdread(
         &self,
-        id: usize,
+        id: FdArg,
         payload: UserSliceRw,
         flags: CallFlags,
         _metadata: &[u64],
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        let (is_write_not_read, key) = from_raw_id(id);
+        let (is_write_not_read, key) = from_raw_id(id.fd);
 
         if is_write_not_read {
             return Err(Error::new(EBADF));
@@ -496,6 +515,7 @@ impl KernelScheme for PipeScheme {
                 let fds_to_transfer: Vec<_> = vec.drain(..fds_to_read).collect();
                 drop(vec);
 
+                bulk_insert_fds(fds_to_transfer, payload, &mut token)?;
                 event::trigger_locked(
                     GlobalSchemes::Pipe.scheme_id(),
                     key | WRITE_NOT_READ_BIT,
@@ -503,10 +523,6 @@ impl KernelScheme for PipeScheme {
                     token.token(),
                 );
                 pipe.write_condition.notify_locked(token.token());
-
-                if flags.contains(CallFlags::FD_UPPER) {
-                    bulk_insert_fds(fds_to_transfer, payload, &mut token)?;
-                }
 
                 return Ok(fds_to_read);
             }

@@ -10,8 +10,9 @@ use core::{
 };
 use slab::Slab;
 use syscall::{
-    schemev2::{Cqe, CqeOpcode, Opcode, Sqe, SqeFlags},
-    CallFlags, FmoveFdFlags, FobtainFdFlags, MunmapFlags, RecvFdFlags, SchemeSocketCall,
+    schemev2::{Opcode, SqeFlags},
+    schemev3::{Cqe, CqeOpcode, Sqe},
+    CallFlags, CapRights, FmoveFdFlags, FobtainFdFlags, MunmapFlags, RecvFdFlags, SchemeSocketCall,
     SendFdFlags, StdFsCallKind, EVENT_HUP, MAP_FIXED_NOREPLACE,
 };
 
@@ -28,10 +29,10 @@ use crate::{
     },
     event,
     memory::{Frame, Page, VirtualAddress, PAGE_SIZE},
-    scheme::SchemeId,
+    scheme::{FdArg, SchemeId},
     sync::{CleanLockToken, LockToken, Mutex, RwLock, WaitQueue, L1, L3},
     syscall::{
-        data::{Map, StdFsCallMeta},
+        data::{FdType, Map, StdFsCallMeta},
         error::*,
         flag::{EventFlags, MapFlags, EVENT_READ, O_NONBLOCK, PROT_READ},
         usercopy::{UserSlice, UserSliceRo, UserSliceRw, UserSliceWo},
@@ -67,16 +68,16 @@ enum State {
 
 #[derive(Debug)]
 enum Response {
-    Regular(Result<usize>, u8, bool),
-    Fd(Arc<LockedFileDescription>),
+    Regular(Result<usize>, u8, bool, [u64; 2]),
+    Fd(Arc<LockedFileDescription>, CapRights, [u64; 2]),
     MultipleFds(Option<Vec<FileDescriptor>>),
 }
 
 impl Response {
     fn into_regular(self) -> Result<usize> {
         match self {
-            Response::Regular(res, _, _) => res,
-            Response::Fd(_) | Response::MultipleFds(_) => Err(Error::new(EIO)),
+            Response::Regular(res, _, _, _) => res,
+            Response::Fd(_, _, _) | Response::MultipleFds(_) => Err(Error::new(EIO)),
         }
     }
 }
@@ -95,10 +96,12 @@ enum ParsedCqe {
         tag: u32,
         res: Result<usize>,
         extra0: u8,
+        meta: [u64; 2],
     },
     ResponseWithFd {
         tag: u32,
         fd: usize,
+        meta: [u64; 2],
     },
     ResponseWithMultipleFds {
         tag: u32,
@@ -119,6 +122,7 @@ enum ParsedCqe {
         tag: u32,
         res: Result<usize>,
         extra0: u8,
+        meta: [u64; 2],
     },
 }
 impl ParsedCqe {
@@ -129,15 +133,18 @@ impl ParsedCqe {
                     tag: cqe.tag,
                     res: Error::demux(cqe.result as usize),
                     extra0: cqe.extra_raw[0],
+                    meta: cqe.meta,
                 },
                 CqeOpcode::RespondAndNotifyOnDetach => Self::RespondAndNotifyOnDetach {
                     tag: cqe.tag,
                     res: Error::demux(cqe.result as usize),
                     extra0: cqe.extra_raw[0],
+                    meta: cqe.meta,
                 },
                 CqeOpcode::RespondWithFd => Self::ResponseWithFd {
                     tag: cqe.tag,
                     fd: cqe.result as usize,
+                    meta: cqe.meta,
                 },
                 CqeOpcode::RespondWithMultipleFds => Self::ResponseWithMultipleFds {
                     tag: cqe.tag,
@@ -207,11 +214,8 @@ impl UserInner {
                 sqe_flags: SqeFlags::empty(),
                 tag: 0, // will be assigned
                 caller: ctx.pid as u64,
-                args: {
-                    let mut a = args.args();
-                    a[5] = uid_gid_hack_merge([ctx.uid, ctx.gid]);
-                    a
-                },
+                caller_ctx: uid_gid_hack_merge([ctx.uid, ctx.gid]),
+                args: args.args(),
                 ..Default::default()
             },
             caller_responsible,
@@ -802,9 +806,8 @@ impl UserInner {
     pub fn write(&self, buf: UserSliceRo, token: &mut CleanLockToken) -> Result<usize> {
         let mut bytes_read = 0;
         for chunk in buf.in_exact_chunks(size_of::<Cqe>()) {
-            match ParsedCqe::parse_cqe(&unsafe { chunk.read_exact::<Cqe>()? })
-                .and_then(|p| self.handle_parsed(&p, token))
-            {
+            let cqe = &unsafe { chunk.read_exact::<Cqe>()? };
+            match ParsedCqe::parse_cqe(cqe).and_then(|p| self.handle_parsed(&p, token)) {
                 Ok(()) => bytes_read += size_of::<Cqe>(),
                 Err(_) if bytes_read > 0 => break,
                 Err(error) => return Err(error),
@@ -836,16 +839,10 @@ impl UserInner {
                 Sqe {
                     opcode: Opcode::RequestMmap as u8,
                     sqe_flags: SqeFlags::empty(),
-
                     tag: tag as u32,
-                    args: {
-                        let mut args =
-                            [id as u64, flags.bits() as u64, required_page_count as u64].args();
-                        args[5] = uid_gid_hack_merge(uid_gid);
-                        args
-                    },
-
+                    args: [id as u64, flags.bits() as u64, required_page_count as u64].args(),
                     caller: { context::current().read(token.token()).pid as u64 },
+                    caller_ctx: uid_gid_hack_merge(uid_gid),
                     ..Default::default()
                 },
                 &mut token.downgrade(),
@@ -858,29 +855,46 @@ impl UserInner {
     }
     fn handle_parsed(&self, cqe: &ParsedCqe, token: &mut CleanLockToken) -> Result<()> {
         match *cqe {
-            ParsedCqe::RegularResponse { tag, res, extra0 } => {
-                self.respond(tag, Response::Regular(res, extra0, false), token)?
-            }
-            ParsedCqe::RespondAndNotifyOnDetach { tag, res, extra0 } => {
-                self.respond(tag, Response::Regular(res, extra0, true), token)?
-            }
-            ParsedCqe::ResponseWithFd { tag, fd } => self.respond(
+            ParsedCqe::RegularResponse {
                 tag,
-                Response::Fd({
-                    {
-                        let current_lock = context::current();
-                        let mut current = current_lock.read(token.token());
-                        let (context, mut token) = current.token_split();
-                        context.remove_file(FileHandle::from(fd), &mut token)
-                    }
-                    .ok_or(Error::new(EINVAL))?
-                    .description
-                }),
-                token,
-            )?,
+                res,
+                extra0,
+                meta,
+            } => {
+                let response = Response::Regular(res, extra0, false, meta);
+                self.respond(tag, response, token)?;
+            }
+
+            ParsedCqe::RespondAndNotifyOnDetach {
+                tag,
+                res,
+                extra0,
+                meta,
+            } => {
+                self.respond(tag, Response::Regular(res, extra0, true, meta), token)?;
+            }
+
+            ParsedCqe::ResponseWithFd { tag, fd, meta } => {
+                let file = {
+                    let current_lock = context::current();
+                    let mut current = current_lock.read(token.token());
+                    let (context, mut token) = current.token_split();
+                    context
+                        .remove_file(FileHandle::from(fd), &mut token)
+                        .ok_or(Error::new(EINVAL))?
+                };
+
+                self.respond(
+                    tag,
+                    Response::Fd(file.description, file.cap_rights, meta),
+                    token,
+                )?;
+            }
+
             ParsedCqe::ResponseWithMultipleFds { tag, num_fds: _ } => {
                 self.respond(tag, Response::MultipleFds(None), token)?;
             }
+
             ParsedCqe::ObtainFd {
                 tag,
                 flags: _,
@@ -1011,7 +1025,7 @@ impl UserInner {
                     } => {
                         // Convert ECANCELED to EINTR if a request was being canceled (currently always
                         // due to signals).
-                        if let Response::Regular(ref mut res, _, _) = response
+                        if let Response::Regular(ref mut res, _, _, _) = response
                             && canceling
                             && *res == Err(Error::new(ECANCELED))
                         {
@@ -1019,7 +1033,7 @@ impl UserInner {
                         }
 
                         // TODO: Require ECANCELED?
-                        if let Response::Regular(ref mut res, _, _) = response
+                        if let Response::Regular(ref mut res, _, _, _) = response
                             && !canceling
                             && *res == Err(Error::new(EINTR))
                         {
@@ -1450,7 +1464,7 @@ impl UserScheme {
     fn call_generic<const READ: bool, const WRITE: bool>(
         &self,
         opcode: Opcode,
-        fds: &[usize],
+        fds: &[FdArg],
         slice: UserSlice<READ, WRITE>,
         metadata: &[u64],
         mut on_response: impl FnMut(bool, &mut CleanLockToken),
@@ -1461,10 +1475,18 @@ impl UserScheme {
         let ctx = { context::current().read(token.token()).caller_ctx() };
 
         let mut sqe_flags = SqeFlags::empty();
-        let mut last_arg = 0;
+        let mut args = {
+            let fd0 = fds[0];
+            let mut args = [fd0.fd as u64, address.base() as u64, address.len() as u64].args();
+            args[6] = fd0.cap_ctx.rights.bits();
+            args
+        };
+
         if fds.len() == 2 {
+            let fd1 = fds[1];
             sqe_flags |= SqeFlags::MULTIPLE_IDS;
-            last_arg = fds[1] as u64;
+            args[7] = fd1.fd as u64;
+            args[8] = fd1.cap_ctx.rights.bits();
         } else if fds.len() > 2 || fds.is_empty() {
             return Err(Error::new(EINVAL));
         }
@@ -1474,29 +1496,20 @@ impl UserScheme {
             sqe_flags,
             tag: 0, // will be assigned
             caller: ctx.pid as u64,
-            args: {
-                let mut args = [fds[0] as u64, address.base() as u64, address.len() as u64].args();
-                args[5] = last_arg;
-                args
-            },
+            caller_ctx: uid_gid_hack_merge([ctx.uid, ctx.gid]),
+            args,
             ..Default::default()
         };
 
-        if fds.len() == 2 {
-            let dst = &mut sqe.args[3..5];
-            let len = dst.len().min(metadata.len());
-            dst[..len].copy_from_slice(&metadata[..len]);
-        } else {
-            let dst = &mut sqe.args[3..];
-            let len = dst.len().min(metadata.len());
-            dst[..len].copy_from_slice(&metadata[..len]);
-        }
+        let dst = &mut sqe.args[3..];
+        let len = dst.len().min(metadata.len());
+        dst[..len].copy_from_slice(&metadata[..len]);
 
         match self
             .inner
             .call_inner(Vec::new(), sqe, address.span(), token, allow_direct_switch)
         {
-            Ok(Response::Regular(res, _, notify_on_detach)) => {
+            Ok(Response::Regular(res, _, notify_on_detach, _)) => {
                 address.release(token)?;
                 on_response(notify_on_detach, token);
                 res
@@ -1516,7 +1529,7 @@ impl UserScheme {
 impl KernelScheme for UserScheme {
     fn kopenat(
         &self,
-        file: usize,
+        file: FdArg,
         path: super::StrOrBytes,
         flags: usize,
         fcntl_flags: u32,
@@ -1528,7 +1541,14 @@ impl KernelScheme for UserScheme {
             ctx,
             Vec::new(),
             Opcode::OpenAt,
-            [file, address.base(), address.len(), flags, fcntl_flags as _],
+            [
+                file.fd,
+                address.base(),
+                address.len(),
+                flags,
+                fcntl_flags as _,
+                file.cap_ctx.rights.bits() as usize,
+            ],
             address.span(),
             token,
             DEF_ALLOW_DIRECT_SWITCH,
@@ -1537,14 +1557,38 @@ impl KernelScheme for UserScheme {
         address.release(token)?;
 
         match result? {
-            Response::Regular(res, fl, _) => Ok({
+            Response::Regular(res, fl, _, meta) => Ok({
                 let fd = res?;
+                let cap_rights = CapRights::from_bits_retain(meta[0]);
+                let fd_type = FdType(meta[1] as u32);
                 OpenResult::SchemeLocal(
                     fd,
                     InternalFlags::from_extra0(fl).ok_or(Error::new(EINVAL))?,
+                    cap_rights,
+                    fd_type,
                 )
             }),
-            Response::Fd(description) => Ok(OpenResult::External(FileDescriptor { description })),
+            Response::Fd(desc, orig_rights, meta) => {
+                let requested_rights = CapRights::from_bits_retain(meta[0]);
+
+                let requested_fd_type =
+                    FdType(u32::try_from(meta[1]).map_err(|_| Error::new(EINVAL))?);
+
+                let actual_fd_type = *desc.read(token.token()).fd_type();
+
+                let cap_rights = if requested_fd_type == actual_fd_type {
+                    orig_rights & requested_rights
+                } else if requested_fd_type == FdType::ANY {
+                    orig_rights & (requested_rights.kernel_bits() | CapRights::SCHEME_MASK)
+                } else {
+                    return Err(Error::new(EINVAL));
+                };
+
+                Ok(OpenResult::External(FileDescriptor {
+                    description: desc,
+                    cap_rights,
+                }))
+            }
             Response::MultipleFds(_) => Err(Error::new(EIO)),
         }
     }
@@ -1657,7 +1701,8 @@ impl KernelScheme for UserScheme {
                     opcode: Opcode::CloseMsg as u8,
                     sqe_flags: SqeFlags::empty(),
                     args: [id as u64].args(),
-                    caller: 0, // TODO?
+                    caller: 0,     // TODO?
+                    caller_ctx: 0, // TODO?
                     ..Default::default()
                 },
                 &mut token.downgrade(),
@@ -1687,6 +1732,7 @@ impl KernelScheme for UserScheme {
                     sqe_flags: SqeFlags::empty(),
                     args: [id as u64].args(),
                     caller: ctx.pid as u64,
+                    caller_ctx: uid_gid_hack_merge([ctx.uid, ctx.gid]),
                     ..Default::default()
                 },
                 &mut token.downgrade(),
@@ -1724,14 +1770,28 @@ impl KernelScheme for UserScheme {
         address.release(token)?;
 
         match result? {
-            Response::Regular(res, fl, _) => Ok({
+            Response::Regular(res, fl, _, meta) => Ok({
                 let fd = res?;
+                let cap_rights = CapRights::from_bits_retain(meta[0]);
+                let fd_type = FdType(meta[1] as u32);
                 OpenResult::SchemeLocal(
                     fd,
                     InternalFlags::from_extra0(fl).ok_or(Error::new(EINVAL))?,
+                    cap_rights,
+                    fd_type,
                 )
             }),
-            Response::Fd(description) => Ok(OpenResult::External(FileDescriptor { description })),
+            Response::Fd(desc, orig_rights, meta) => {
+                let cap_rights = CapRights::from_bits_retain(meta[0]);
+                let generic_mask = cap_rights & !CapRights::SCHEME_MASK;
+                let target_scheme_bits = orig_rights & CapRights::SCHEME_MASK;
+                let new_rights =
+                    (orig_rights & generic_mask) | target_scheme_bits | CapRights::SCHEME_MASK;
+                Ok(OpenResult::External(FileDescriptor {
+                    description: desc,
+                    cap_rights: new_rights,
+                }))
+            }
             Response::MultipleFds(_) => Err(Error::new(EIO)),
         }
     }
@@ -1902,7 +1962,7 @@ impl KernelScheme for UserScheme {
     }
     fn kcall(
         &self,
-        fds: &[usize],
+        fds: &[FdArg],
         payload: UserSliceRw,
         flags: CallFlags,
         metadata: &[u64],
@@ -1936,7 +1996,7 @@ impl KernelScheme for UserScheme {
     }
     fn kstdfscall(
         &self,
-        fds: &[usize],
+        fds: &[FdArg],
         _kind: StdFsCallKind,
         desc: Arc<LockedFileDescription>,
         payload: UserSliceRw,
@@ -1978,7 +2038,7 @@ impl KernelScheme for UserScheme {
     }
     fn kfdwrite(
         &self,
-        number: usize,
+        id: FdArg,
         fds: Vec<FileDescriptor>,
         flags: CallFlags,
         metadata: &[u64],
@@ -1993,17 +2053,24 @@ impl KernelScheme for UserScheme {
 
         let ctx = { context::current().read(token.token()).caller_ctx() };
         let len = fds.len();
+        let mut buf: [u64; 7] = [
+            id.fd as u64,
+            sendfd_flags.bits() as u64,
+            len as u64,
+            0,
+            0,
+            0,
+            id.cap_ctx.rights.bits(),
+        ];
+        let dst = &mut buf[3..];
+        let len = dst.len().min(metadata.len());
+        dst[..len].copy_from_slice(&metadata[..len]);
         inner
             .call(
                 ctx,
                 fds,
                 Opcode::Sendfd,
-                [
-                    number,
-                    sendfd_flags.bits(),
-                    *metadata.first().unwrap_or(&0) as usize,
-                    len,
-                ],
+                buf,
                 &mut PageSpan::empty(),
                 token,
                 DEF_ALLOW_DIRECT_SWITCH,
@@ -2012,7 +2079,7 @@ impl KernelScheme for UserScheme {
     }
     fn kfdread(
         &self,
-        id: usize,
+        id: FdArg,
         payload: UserSliceRw,
         flags: CallFlags,
         metadata: &[u64],
@@ -2029,30 +2096,36 @@ impl KernelScheme for UserScheme {
         }
         let ctx = { context::current().read(token.token()).caller_ctx() };
         let len = payload.len() / size_of::<usize>();
+        let mut buf: [u64; 7] = [
+            id.fd as u64,
+            recvfd_flags.bits() as u64,
+            len as u64,
+            0,
+            0,
+            0,
+            id.cap_ctx.rights.bits(),
+        ];
+        let dst = &mut buf[3..];
+        let len = dst.len().min(metadata.len());
+        dst[..len].copy_from_slice(&metadata[..len]);
         let res = inner.call(
             ctx,
             Vec::new(),
             Opcode::Recvfd,
-            [
-                id,
-                recvfd_flags.bits(),
-                len,
-                *metadata.first().unwrap_or(&0) as usize,
-                *metadata.get(1).unwrap_or(&0) as usize,
-            ],
+            buf,
             &mut PageSpan::empty(),
             token,
             DEF_ALLOW_DIRECT_SWITCH,
         )?;
 
         let descriptions_opt = match res {
-            Response::Regular(res, _, _) => {
+            Response::Regular(res, ..) => {
                 return match res {
                     Ok(_) => Err(Error::new(EIO)),
                     Err(e) => Err(e),
                 }
             }
-            Response::Fd(_) => return Err(Error::new(EIO)),
+            Response::Fd(..) => return Err(Error::new(EIO)),
             Response::MultipleFds(fds) => fds,
         };
 
@@ -2068,7 +2141,7 @@ impl KernelScheme for UserScheme {
 
     fn translate_std_fs_call(
         &self,
-        fds: &[usize],
+        fds: &[FdArg],
         desc: Arc<LockedFileDescription>,
         payload: UserSliceRw,
         flags: CallFlags,
@@ -2087,16 +2160,16 @@ impl KernelScheme for UserScheme {
 }
 
 trait Args: Copy {
-    fn args(self) -> [u64; 6];
+    fn args(self) -> [u64; 9];
 }
 impl<const N: usize> Args for [u64; N] {
-    fn args(self) -> [u64; 6] {
-        const { assert!(N <= 6) };
+    fn args(self) -> [u64; 9] {
+        const { assert!(N <= 9) };
         core::array::from_fn(|i| self.get(i).copied().unwrap_or(0))
     }
 }
 impl<const N: usize> Args for [usize; N] {
-    fn args(self) -> [u64; 6] {
+    fn args(self) -> [u64; 9] {
         self.map(|s| s as u64).args()
     }
 }

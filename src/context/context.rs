@@ -11,10 +11,7 @@ use syscall::{SigProcControl, Sigcontrol, UPPER_FDTBL_TAG};
 use crate::{
     arch::interrupt::InterruptStack,
     common::aligned_box::AlignedBox,
-    context::{
-        self, arch,
-        file::{FileDescriptor, LockedFileDescription},
-    },
+    context::{self, arch, file::FileDescriptor},
     cpu_set::{LogicalCpuId, LogicalCpuSet},
     cpu_stats,
     memory::{

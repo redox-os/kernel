@@ -3,7 +3,7 @@
 
 //use core::sync::atomic::AtomicBool;
 
-use syscall::data::GlobalSchemes;
+use syscall::data::{FdType, GlobalSchemes};
 
 use crate::{
     event,
@@ -75,13 +75,14 @@ impl KernelScheme for SerioScheme {
 
     fn kopenat(
         &self,
-        id: usize,
+        id: crate::scheme::FdArg,
         user_buf: StrOrBytes,
         _flags: usize,
         _fcntl_flags: u32,
         ctx: CallerCtx,
         token: &mut CleanLockToken,
     ) -> Result<OpenResult> {
+        let id = id.fd;
         {
             let handles = HANDLES.read(token.token());
             let handle = handles.get(id)?;
@@ -105,7 +106,12 @@ impl KernelScheme for SerioScheme {
             kind: HandleKind::Device(index),
         });
 
-        Ok(OpenResult::SchemeLocal(id, InternalFlags::empty()))
+        Ok(OpenResult::SchemeLocal(
+            id,
+            InternalFlags::empty(),
+            CapRights::ALL,
+            FdType::default(),
+        ))
     }
 
     fn fevent(

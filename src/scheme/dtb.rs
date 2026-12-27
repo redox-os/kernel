@@ -9,7 +9,7 @@ use crate::{
     syscall::{
         data::Stat,
         error::*,
-        flag::{MODE_FILE, O_STAT},
+        flag::{CapRights, MODE_FILE, O_STAT},
         usercopy::UserSliceWo,
     },
 };
@@ -56,13 +56,14 @@ impl KernelScheme for DtbScheme {
     }
     fn kopenat(
         &self,
-        id: usize,
+        id: crate::scheme::FdArg,
         user_buf: StrOrBytes,
         _flags: usize,
         _fcntl_flags: u32,
         _ctx: CallerCtx,
         token: &mut CleanLockToken,
     ) -> Result<OpenResult> {
+        let id = id.fd;
         if !matches!(
             HANDLES.read(token.token()).get(id)?.kind,
             HandleKind::SchemeRoot
@@ -80,7 +81,12 @@ impl KernelScheme for DtbScheme {
                 kind: HandleKind::RawData,
                 stat: _flags & O_STAT == O_STAT,
             });
-            return Ok(OpenResult::SchemeLocal(id, InternalFlags::POSITIONED));
+            return Ok(OpenResult::SchemeLocal(
+                id,
+                InternalFlags::POSITIONED,
+                syscall::CapRights::ALL,
+                syscall::FdType::default(),
+            ));
         }
 
         Err(Error::new(ENOENT))

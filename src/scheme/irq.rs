@@ -13,8 +13,9 @@ use fdt::properties::PHandle;
 use smallvec::SmallVec;
 use spin::{Mutex, Once};
 use syscall::{
-    data::GlobalSchemes,
+    data::{FdType, GlobalSchemes},
     dirent::{DirEntry, DirentBuf, DirentKind},
+    CapRights,
 };
 
 use crate::context::file::InternalFlags;
@@ -257,13 +258,14 @@ impl crate::scheme::KernelScheme for IrqScheme {
     }
     fn kopenat(
         &self,
-        id: usize,
+        id: crate::scheme::FdArg,
         user_buf: StrOrBytes,
         flags: usize,
         _fcntl_flags: u32,
         ctx: CallerCtx,
         token: &mut CleanLockToken,
     ) -> Result<OpenResult> {
+        let id = id.fd;
         {
             let handles = HANDLES.read(token.token());
             let handle = handles.get(id)?;
@@ -360,7 +362,12 @@ impl crate::scheme::KernelScheme for IrqScheme {
             return Err(Error::new(ENOENT));
         };
         let fd = HANDLES.write(token.token()).insert(handle);
-        Ok(OpenResult::SchemeLocal(fd, int_flags))
+        Ok(OpenResult::SchemeLocal(
+            fd,
+            int_flags,
+            CapRights::ALL,
+            FdType::default(),
+        ))
     }
     fn getdents(
         &self,
