@@ -39,6 +39,14 @@ struct PvclockVcpuTimeInfo {
     _pad: [u8; 2],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct PvclockWallClock {
+    version: u32,
+    sec: u32,
+    nsec: u32,
+}
+
 const MSR_KVM_SYSTEM_TIME_NEW: u32 = 0x4b564d01;
 const MSR_KVM_WALL_CLOCK_NEW: u32 = 0x4b564d00;
 
@@ -201,4 +209,40 @@ pub unsafe fn init() -> bool {
             false
         }
     }
+}
+
+/// Ask KVM for the time at which `monotonic_absolute` was zero, in nanoseconds since the Unix
+/// epoch. Returns `None` if `init` did not set up the clock on this CPU.
+pub fn wall_clock_at_zero() -> Option<u128> {
+    // This MSR has the same feature bit as the one that `init` uses.
+    let tsc_info = &PercpuBlock::current().misc_arch_info.tsc_info;
+    if tsc_info.vcpu_page.get().is_null() {
+        return None;
+    }
+
+    // This frame is never freed.
+    // KVM writes to this address again if the VMM restores the MSR, e.g. from a snapshot.
+    // We don't read it again (yet).
+    let frame = allocate_frame(true)?;
+    let ptr = crate::memory::RmmA::phys_to_virt(frame.base()).data() as *const PvclockWallClock;
+
+    // SAFETY: KVM supports the MSR, and the frame belongs to it from here on.
+    unsafe { x86::msr::wrmsr(MSR_KVM_WALL_CLOCK_NEW, frame.base().data() as u64) };
+
+    for _ in 0..10 {
+        // SAFETY: The frame is mapped, zeroed, large enough and never freed.
+        let (version, sec, nsec, new_version) = unsafe {
+            (
+                addr_of!((*ptr).version).read_volatile(),
+                addr_of!((*ptr).sec).read_volatile(),
+                addr_of!((*ptr).nsec).read_volatile(),
+                addr_of!((*ptr).version).read_volatile(),
+            )
+        };
+
+        if version != 0 && version & 1 == 0 && version == new_version {
+            return Some(u128::from(sec) * crate::time::NANOS_PER_SEC + u128::from(nsec));
+        }
+    }
+    None
 }
