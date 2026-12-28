@@ -302,7 +302,7 @@ pub unsafe fn init() {
             // taking the I/O APIC would change EOI for every IRQ on that machine.
             // Cloud Hypervisor has no 8259 and leaves the flag clear.
             if madt.flags & madt::FLAG_PCAT != 0 {
-                println!("PC-AT 8259 present, keeping PIC.");
+                info!("PC-AT 8259 present, keeping PIC.");
                 return;
             }
 
@@ -318,7 +318,7 @@ pub unsafe fn init() {
         }
 
         if ioapics().is_empty() {
-            println!("No I/O APIC described, keeping 8259 PIC.");
+            info!("No I/O APIC described, keeping 8259 PIC.");
             return;
         }
 
@@ -352,7 +352,7 @@ pub unsafe fn init() {
             let apic = match find_ioapic(gsi) {
                 Some(ioapic) => ioapic,
                 None => {
-                    println!("Unable to find a suitable APIC for legacy IRQ {} (GSI {}). It will not be mapped.", legacy_irq, gsi);
+                    warn!("Unable to find a suitable APIC for legacy IRQ {} (GSI {}). It will not be mapped.", legacy_irq, gsi);
                     continue;
                 }
             };
@@ -378,7 +378,7 @@ pub unsafe fn init() {
             };
             apic.map(redir_tbl_index, map_info);
         }
-        println!(
+        info!(
             "I/O APICs: {:?}, overrides: {:?}",
             ioapics(),
             src_overrides()
