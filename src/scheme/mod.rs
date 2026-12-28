@@ -315,9 +315,9 @@ impl KernelScheme for SchemeList {
                     params.number,
                     params.flags as u32,
                     InternalFlags::from_extra0(params.internal_flags).ok_or(Error::new(EINVAL))?,
-                    FdType::ANY,
+                    params.fd_type,
                 ))),
-                cap_rights: CapRights::ALL,
+                cap_rights: params.cap_rights,
             }));
         }
 
