@@ -329,7 +329,7 @@ pub fn spawn(
 
     let mut context = Context::new(owner_proc_id, stack)?;
 
-    let _ = context.set_addr_space(Some(AddrSpaceWrapper::new()?), token.downgrade());
+    let _ = context.set_addr_space(Some((AddrSpaceWrapper::new()?, token.downgrade())));
     context
         .arch
         .setup_initial_call(&context.kstack, func, userspace_allowed);
