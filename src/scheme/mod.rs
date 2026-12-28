@@ -815,7 +815,7 @@ pub trait KernelScheme: Send + Sync + 'static {
         match kind {
             // Seems unlikely any kernel scheme will implement this. If so, it can be added back to
             // this trait.
-            Relpathat | Frenameat | Flinkat | Fchown | Unlinkat => Err(Error::new(EOPNOTSUPP)),
+            Relpathat | Renameat | Linkat | Fchown | Unlinkat => Err(Error::new(EOPNOTSUPP)),
 
             _ => {
                 if fds.len() != 1 {
