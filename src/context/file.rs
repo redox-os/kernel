@@ -139,6 +139,9 @@ pub struct FileDescriptor {
 
     /// Capability rights
     pub cap_rights: CapRights,
+
+    /// Maximum depth that a request can traverse upward
+    pub max_upward_depth: Option<usize>,
 }
 
 impl FileDescription {

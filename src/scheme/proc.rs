@@ -877,6 +877,7 @@ impl KernelScheme for ProcScheme {
                                     .map(|r| Arc::clone(&r.description))
                                     .ok_or(Error::new(EBADF))?,
                                 cap_rights: CapRights::ALL,
+                                max_upward_depth: None,
                             }));
                         }
 

@@ -300,6 +300,7 @@ fn insert_fd(scheme_ref: KernelSchemeRef, number: usize, token: &mut CleanLockTo
                     FdType::default(),
                 ))),
                 cap_rights: syscall::CapRights::ALL,
+                max_upward_depth: None,
             },
             &mut token,
         )

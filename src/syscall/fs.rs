@@ -100,6 +100,7 @@ pub fn openat_into(
                     fd: desc.number,
                     cap_ctx: FdCapCtx {
                         rights: pipe.cap_rights,
+                        max_upward_depth: pipe.max_upward_depth,
                     },
                 },
                 *desc.fd_type(),
@@ -133,6 +134,7 @@ pub fn openat_into(
                         fd_type,
                     ))),
                     cap_rights,
+                    max_upward_depth: fd_arg.cap_ctx.max_upward_depth,
                 }
             }
             OpenResult::External(file) => file,
@@ -165,6 +167,7 @@ fn duplicate_file(
         return Ok(FileDescriptor {
             description: Arc::clone(&file.description),
             cap_rights: file.cap_rights,
+            max_upward_depth: file.max_upward_depth,
         });
     }
 
@@ -196,6 +199,7 @@ fn duplicate_file(
                     fd_type,
                 ))),
                 cap_rights,
+                max_upward_depth: None,
             })
         }
         OpenResult::External(file) => Ok(file),
@@ -306,6 +310,7 @@ fn call_normal(
             fd: desc.number,
             cap_ctx: FdCapCtx {
                 rights: file.cap_rights,
+                max_upward_depth: file.max_upward_depth,
             },
         });
         drop(desc);
@@ -331,6 +336,7 @@ fn call_normal(
                 fd: desc.number,
                 cap_ctx: FdCapCtx {
                     rights: file.cap_rights,
+                    max_upward_depth: file.max_upward_depth,
                 },
             });
             Ok(())
@@ -382,6 +388,7 @@ fn call_fdwrite(
                     fd: desc.number,
                     cap_ctx: FdCapCtx {
                         rights: file_descriptor.cap_rights,
+                        max_upward_depth: file_descriptor.max_upward_depth,
                     },
                 },
             ))
@@ -439,6 +446,7 @@ fn call_fdread(
                 fd: desc.number,
                 cap_ctx: FdCapCtx {
                     rights: file_descriptor.cap_rights,
+                    max_upward_depth: file_descriptor.max_upward_depth,
                 },
             },
         ))
@@ -523,6 +531,21 @@ pub fn fcntl(fd: FileHandle, cmd: usize, arg: usize, token: &mut CleanLockToken)
                     file.cap_rights = requested.rights;
                     Ok(0)
                 }
+                F_SET_MAX_UPWARD_DEPTH => {
+                    match file.max_upward_depth {
+                        Some(current) => {
+                            if arg > current {
+                                return Err(Error::new(EPERM));
+                            }
+                            file.max_upward_depth = Some(arg);
+                        }
+                        None => {
+                            file.max_upward_depth = Some(arg);
+                        }
+                    }
+                    Ok(arg)
+                }
+                F_GET_MAX_UPWARD_DEPTH => Ok(file.max_upward_depth.unwrap_or(usize::MAX)),
                 _ => Err(Error::new(EINVAL)),
             },
             None => Err(Error::new(EBADF)),

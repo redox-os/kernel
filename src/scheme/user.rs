@@ -1548,6 +1548,7 @@ impl KernelScheme for UserScheme {
                 flags,
                 fcntl_flags as _,
                 file.cap_ctx.rights.bits() as usize,
+                file.cap_ctx.max_upward_depth.unwrap_or(usize::MAX),
             ],
             address.span(),
             token,
@@ -1587,6 +1588,7 @@ impl KernelScheme for UserScheme {
                 Ok(OpenResult::External(FileDescriptor {
                     description: desc,
                     cap_rights,
+                    max_upward_depth: file.cap_ctx.max_upward_depth,
                 }))
             }
             Response::MultipleFds(_) => Err(Error::new(EIO)),
@@ -1790,6 +1792,7 @@ impl KernelScheme for UserScheme {
                 Ok(OpenResult::External(FileDescriptor {
                     description: desc,
                     cap_rights: new_rights,
+                    max_upward_depth: None,
                 }))
             }
             Response::MultipleFds(_) => Err(Error::new(EIO)),

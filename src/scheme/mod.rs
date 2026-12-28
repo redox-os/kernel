@@ -318,6 +318,7 @@ impl KernelScheme for SchemeList {
                     params.fd_type,
                 ))),
                 cap_rights: params.cap_rights,
+                max_upward_depth: None,
             }));
         }
 
@@ -583,6 +584,7 @@ pub fn init_globals() {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FdCapCtx {
     pub rights: CapRights,
+    pub max_upward_depth: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
