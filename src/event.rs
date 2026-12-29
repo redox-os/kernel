@@ -67,7 +67,7 @@ impl EventQueue {
         if block {
             let mut time = crate::time::monotonic(token);
             time += timeout as u128 * 1_000_000;
-            context::current().write(token.token()).wake = Some(time);
+            context::current().write(token.token()).set_wake(time);
         }
         let r = self
             .queue

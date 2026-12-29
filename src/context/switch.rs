@@ -22,6 +22,7 @@ use core::{
     cell::{Cell, Ref, RefCell},
     cmp::Reverse,
     matches, mem,
+    num::NonZeroU128,
     option::Option::{None, Some},
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -88,7 +89,7 @@ fn update_runnable(
     // If context is soft-blocked and has a wake-up time, check if it should wake up.
     if context.status.is_soft_blocked()
         && let Some(wake) = context.wake
-        && schedule_time >= wake
+        && schedule_time >= wake.get()
     {
         context.wake = None;
         context.unblock_no_ipi();
@@ -298,7 +299,10 @@ fn schedule(
         let mut timers = percpu.switch_internals.tmp_timers.borrow_mut();
         assert!(timers.is_empty());
         {
-            let split_key = (schedule_time.saturating_add(1), WeakContextRef(Weak::new()));
+            let split_key = (
+                NonZeroU128::new(schedule_time.saturating_add(1)).unwrap(),
+                WeakContextRef(Weak::new()),
+            );
             let mut run_queue = percpu.switch_internals.run_queue.lock();
             timers.extend(run_queue.timers.extract_if(..split_key, |_| true));
         }
@@ -1328,8 +1332,8 @@ pub struct ContextSwitchPercpu {
     // wakeups
     pub(crate) ipi_context_wakeup_list: Mutex<L4, Vec<WeakContextRef>>,
     pub(crate) local_wakeup_list: RefCell<Vec<WeakContextRef>>,
-    tmp_wakeups: RefCell<Vec<(Option<u128>, WeakContextRef)>>,
-    tmp_timers: RefCell<Vec<(u128, WeakContextRef)>>,
+    tmp_wakeups: RefCell<Vec<(Option<NonZeroU128>, WeakContextRef)>>,
+    tmp_timers: RefCell<Vec<(NonZeroU128, WeakContextRef)>>,
 
     /// Holds the data necessary for work-stealing
     /// (key, weight, context_ref, guard, addr_space)

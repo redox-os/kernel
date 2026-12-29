@@ -139,7 +139,9 @@ pub fn futex(
                 {
                     let mut context = context_lock.write(token.token());
 
-                    context.wake = timeout_opt.map(|time| time.to_nanos());
+                    if let Some(timeout) = timeout_opt {
+                        context.set_wake(timeout.to_nanos_checked()?);
+                    }
                     if context.is_interrupted() {
                         return Err(Error::new(EINTR));
                     }
