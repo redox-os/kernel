@@ -58,6 +58,13 @@ impl SerialPort<Pio<u8>> {
             modem_sts: ReadOnly::new(Pio::new(base + 6)),
         }
     }
+
+    /// Whether a UART may be behind these ports. `false` rules one out but `true` still needs `init()`.
+    pub fn is_present(&self) -> bool {
+        // Ports that no device claims read as 0xFF which would be
+        // every line status flag at once, errors included.
+        self.line_sts.read() != 0xFF
+    }
 }
 
 impl<T> SerialPort<MmioPtr<T>>
