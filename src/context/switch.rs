@@ -279,9 +279,48 @@ fn schedule(
     //set PIT Interrupt counter to 0, giving each process same amount of PIT ticks
     percpu.switch_internals.pit_ticks.set(0);
 
+    // Alarm (previously in update_runnable)
+    let mut wakeups = percpu.switch_internals.tmp_wakeups.borrow_mut();
+    let mut timers = percpu.switch_internals.tmp_timers.borrow_mut();
+    assert!(timers.is_empty());
+    {
+        let split_key = (schedule_time.saturating_add(1), WeakContextRef(Weak::new()));
+        let mut run_queue = percpu.switch_internals.run_queue.lock();
+        timers.extend(run_queue.timers.extract_if(..split_key, |_| true));
+    }
+
+    let mut i = 0;
+    while i < timers.len() {
+        let (timer_wake, Some(context_lock)) = (timers[i].0, timers[i].1.upgrade()) else {
+            drop(timers.swap_remove(i));
+            continue;
+        };
+
+        match context_lock.try_read(token.token()) {
+            Some(guard) => {
+                if guard.status.is_soft_blocked() && guard.wake == Some(timer_wake) {
+                    let (wake, context_ref) = timers.swap_remove(i);
+                    wakeups.push((Some(wake), context_ref));
+                } else {
+                    drop(timers.swap_remove(i));
+                }
+            }
+            None => {
+                // push to run_queue.timers again
+                i += 1;
+            }
+        }
+    }
+
+    if !timers.is_empty() {
+        let mut run_queue = percpu.switch_internals.run_queue.lock();
+        run_queue.timers.extend(timers.drain(..));
+    }
+    drop(timers);
+
     // Lock the previous (sched) and (real) current context.
     let (mut prev_context_guard, mut cur_context_guard) = {
-        let sched_lock = Arc::clone(&percpu.switch_internals.sched_context());
+        let sched_lock = &percpu.switch_internals.sched_context();
         let cur_guard = unsafe { percpu.switch_internals.take_current_context() };
 
         if Arc::ptr_eq(&sched_lock, cur_guard.rwlock()) {
@@ -304,33 +343,6 @@ fn schedule(
         .as_ref()
         .is_some_and(|g| Arc::ptr_eq(g.rwlock(), &percpu.switch_internals.idle_context())));
     {
-        // Alarm (previously in update_runnable)
-        let mut wakeups = percpu.switch_internals.tmp_wakeups.borrow_mut();
-
-        // These timers coukd have expired
-        let mut timers = percpu.switch_internals.tmp_timers.borrow_mut();
-        timers.clear();
-        {
-            let split_key = (schedule_time.saturating_add(1), WeakContextRef(Weak::new()));
-            let mut run_queue = percpu.switch_internals.run_queue.lock();
-            timers.extend(run_queue.timers.extract_if(..split_key, |_| true));
-        }
-
-        timers.retain(|(wake, context_ref)| {
-            let Some(context_lock) = context_ref.upgrade() else {
-                return false;
-            };
-
-            if let Some(guard) = context_lock.try_read(token.token()) {
-                if guard.status.is_soft_blocked() && guard.wake == Some(*wake) {
-                    wakeups.push((Some(*wake), context_ref.clone()));
-                }
-                false
-            } else {
-                true
-            }
-        });
-
         // Drain from percpu
         {
             let mut local_wake = percpu.switch_internals.local_wakeup_list.borrow_mut();
@@ -356,7 +368,7 @@ fn schedule(
                     assert!(cur_context_guard.is_some());
                     cur_context_guard.as_deref_mut().unwrap()
                 } else {
-                    let Some(g) = (unsafe { context_lock.try_write_arc() }) else {
+                    let Some(g) = (unsafe { context_lock.into_try_write_arc() }) else {
                         if let Some(wake) = wake_opt {
                             run_queue.timers.insert((wake, context_ref));
                         } else {
@@ -567,8 +579,7 @@ fn select_next_context(
     let idle_context = percpu.switch_internals.idle_context();
 
     // Lock the previous context.
-    let prev_context_lock = Arc::clone(prev_context_guard.rwlock());
-    let is_idle = Arc::ptr_eq(&prev_context_lock, &idle_context);
+    let is_idle = Arc::ptr_eq(&prev_context_guard.rwlock(), &idle_context);
     let prev_runnable = !is_idle && prev_context_guard.status.is_runnable();
 
     let elapsed_ticks = elapsed_time as u128 * SCALE / NANOS_PER_TICK;
@@ -608,9 +619,10 @@ fn select_next_context(
         prev_context_guard.rem_slice = 0;
 
         if let Some(wake) = prev_context_guard.wake {
-            contexts_data
-                .timers
-                .insert((wake, WeakContextRef(Arc::downgrade(&prev_context_lock))));
+            contexts_data.timers.insert((
+                wake,
+                WeakContextRef(Arc::downgrade(prev_context_guard.rwlock())),
+            ));
         }
     }
 
@@ -660,7 +672,7 @@ fn select_next_context(
             continue;
         };
 
-        let next_is_current_sched = Arc::ptr_eq(&context_lock, &prev_context_lock);
+        let next_is_current_sched = Arc::ptr_eq(&context_lock, prev_context_guard.rwlock());
         let next_is_current_ctxt = context_lock.is_current();
 
         if Arc::ptr_eq(&context_lock, &idle_context) || next_is_current_sched {
@@ -675,7 +687,7 @@ fn select_next_context(
         let guard: &mut Context = if next_is_current_ctxt {
             cur_context_guard.as_deref_mut().unwrap()
         } else {
-            let Some(g) = (unsafe { context_lock.try_write_arc() }) else {
+            let Some(g) = (unsafe { context_lock.into_try_write_arc() }) else {
                 continue;
             };
             owned_guard.insert(g)
@@ -876,7 +888,7 @@ fn select_next_context(
                     key,
                     ContextQueueValue {
                         vtime: _,
-                        weight,
+                        weight: _,
                         context_ref,
                     },
                 ) in target_queue.queue.iter()
@@ -889,7 +901,7 @@ fn select_next_context(
                         continue;
                     };
 
-                    let Some(guard) = (unsafe { context_lock.try_write_arc() }) else {
+                    let Some(guard) = (unsafe { context_lock.into_try_write_arc() }) else {
                         continue;
                     };
 
@@ -911,8 +923,6 @@ fn select_next_context(
 
                     stolen.push(WorkStealingCandidate {
                         key: *key,
-                        weight: *weight,
-                        context_ref: context_ref.clone(),
                         guard,
                         addr_space: best_addr_space,
                     });
@@ -924,13 +934,14 @@ fn select_next_context(
 
                 for WorkStealingCandidate {
                     key,
-                    weight,
-                    context_ref,
                     mut guard,
                     addr_space,
                 } in stolen.drain(..)
                 {
-                    target_queue.queue.remove(&key);
+                    let (weight, context_ref) = match target_queue.queue.remove(&key) {
+                        Some(queue) => (queue.weight, queue.context_ref),
+                        None => unreachable!(),
+                    };
                     target_queue.total_weight = target_queue.total_weight.saturating_sub(weight);
                     guard.queue_key = None;
 
@@ -1010,7 +1021,7 @@ fn select_next_context(
                     ContextQueueValue {
                         vtime,
                         weight,
-                        context_ref: WeakContextRef(Arc::downgrade(&prev_context_lock)),
+                        context_ref: WeakContextRef(Arc::downgrade(prev_context_guard.rwlock())),
                     },
                 );
                 percpu
@@ -1045,7 +1056,7 @@ fn try_direct_switch_back(
     schedule_time: u128,
     token: &mut CleanLockToken,
 ) -> bool {
-    let next_lock = {
+    let Some(mut next_guard) = ({
         let sched = percpu.switch_internals.sched_ctxt.borrow();
         let sched = sched.as_ref().expect("no sched context");
 
@@ -1053,13 +1064,12 @@ fn try_direct_switch_back(
         if Arc::ptr_eq(context::current_ref().rwlock(), sched) {
             return false;
         }
-        Arc::clone(sched)
-    };
 
-    if next_lock.cpu_id().is_some() {
-        return false;
-    }
-    let Some(mut next_guard) = (unsafe { next_lock.try_write_arc() }) else {
+        if sched.cpu_id().is_some() {
+            return false;
+        }
+        unsafe { sched.try_write_arc() }
+    }) else {
         return false;
     };
 
@@ -1139,7 +1149,7 @@ pub fn direct_switch_to(
     if next_context.cpu_id().is_some() {
         return switch_inner(percpu, schedule_time, token);
     }
-    let Some(mut next_context_guard) = (unsafe { next_context.try_write_arc() }) else {
+    let Some(mut next_context_guard) = (unsafe { next_context.into_try_write_arc() }) else {
         return switch_inner(percpu, schedule_time, token);
     };
 
@@ -1150,7 +1160,7 @@ pub fn direct_switch_to(
             .borrow()
             .as_ref()
             .expect("no sched ctxt"),
-        &next_context,
+        &next_context_guard.rwlock(),
     );
 
     if next_context_guard.rwlock().set_wakeup_pending(false) {
@@ -1345,8 +1355,6 @@ unsafe fn write_two_arcs(
 
 struct WorkStealingCandidate {
     key: ContextQueueKey,
-    weight: u64,
-    context_ref: WeakContextRef,
     addr_space: Option<AddrSpaceSwitchReadGuard>,
     guard: ArcContextLockWriteGuard,
 }

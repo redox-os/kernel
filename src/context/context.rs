@@ -570,6 +570,13 @@ impl ContextLock {
         Some(ArcContextLockWriteGuard { guard, arc })
     }
 
+    /// Like [`Self::try_write_arc`] but avoid cloning Arc in positive path
+    pub unsafe fn into_try_write_arc(self: Arc<Self>) -> Option<ArcContextLockWriteGuard> {
+        let guard = unsafe { (*Arc::as_ptr(&self)).inner.try_write_arc()? };
+        let arc = self;
+        Some(ArcContextLockWriteGuard { guard, arc })
+    }
+
     /// Call f() if write granted or keep retrying until the context running
     #[cfg_attr(feature = "busy_panic", track_caller)]
     pub fn write_unless_running<const WAKEUP: bool, R>(
