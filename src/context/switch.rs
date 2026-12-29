@@ -296,27 +296,41 @@ fn schedule(
 
         // These timers coukd have expired
         let mut timers = percpu.switch_internals.tmp_timers.borrow_mut();
-        timers.clear();
+        assert!(timers.is_empty());
         {
             let split_key = (schedule_time.saturating_add(1), WeakContextRef(Weak::new()));
             let mut run_queue = percpu.switch_internals.run_queue.lock();
             timers.extend(run_queue.timers.extract_if(..split_key, |_| true));
         }
 
-        timers.retain(|(wake, context_ref)| {
-            let Some(context_lock) = context_ref.upgrade() else {
-                return false;
+        let mut i = 0;
+        while i < timers.len() {
+            let (timer_wake, Some(context_lock)) = (timers[i].0, timers[i].1.upgrade()) else {
+                drop(timers.swap_remove(i));
+                continue;
             };
 
-            if let Some(guard) = context_lock.try_read(token.token()) {
-                if guard.status.is_soft_blocked() && guard.wake == Some(*wake) {
-                    wakeups.push((Some(*wake), context_ref.clone()));
+            match context_lock.try_read(token.token()) {
+                Some(guard) => {
+                    if guard.status.is_soft_blocked() && guard.wake == Some(timer_wake) {
+                        let (wake, context_ref) = timers.swap_remove(i);
+                        wakeups.push((Some(wake), context_ref));
+                    } else {
+                        drop(timers.swap_remove(i));
+                    }
                 }
-                false
-            } else {
-                true
+                None => {
+                    // push to run_queue.timers again
+                    i += 1;
+                }
             }
-        });
+        }
+
+        if !timers.is_empty() {
+            let mut run_queue = percpu.switch_internals.run_queue.lock();
+            run_queue.timers.extend(timers.drain(..));
+        }
+        drop(timers);
 
         // Drain from percpu
         {
