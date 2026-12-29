@@ -517,8 +517,7 @@ fn select_next_context(
     let idle_context = percpu.switch_internals.idle_context();
 
     // Lock the previous context.
-    let prev_context_lock = Arc::clone(prev_context_guard.rwlock());
-    let is_idle = Arc::ptr_eq(&prev_context_lock, &idle_context);
+    let is_idle = Arc::ptr_eq(&prev_context_guard.rwlock(), &idle_context);
     let prev_runnable = !is_idle && prev_context_guard.status.is_runnable();
 
     let elapsed_ticks = elapsed_time as u128 * SCALE / NANOS_PER_TICK;
@@ -558,9 +557,10 @@ fn select_next_context(
         prev_context_guard.rem_slice = 0;
 
         if let Some(wake) = prev_context_guard.wake {
-            contexts_data
-                .timers
-                .insert((wake, WeakContextRef(Arc::downgrade(&prev_context_lock))));
+            contexts_data.timers.insert((
+                wake,
+                WeakContextRef(Arc::downgrade(prev_context_guard.rwlock())),
+            ));
         }
     }
 
@@ -610,7 +610,7 @@ fn select_next_context(
             continue;
         };
 
-        let next_is_current_sched = Arc::ptr_eq(&context_lock, &prev_context_lock);
+        let next_is_current_sched = Arc::ptr_eq(&context_lock, &prev_context_guard.rwlock());
         let next_is_current_ctxt = context::is_current(&context_lock);
 
         if Arc::ptr_eq(&context_lock, &idle_context) || next_is_current_sched {
@@ -826,7 +826,7 @@ fn select_next_context(
                     key,
                     ContextQueueValue {
                         vtime: _,
-                        weight,
+                        weight: _,
                         context_ref,
                     },
                 ) in target_queue.queue.iter()
@@ -862,8 +862,6 @@ fn select_next_context(
 
                     stolen.push(WorkStealingCandidate {
                         key: *key,
-                        weight: *weight,
-                        context_ref: context_ref.clone(),
                         guard,
                         addr_space: best_addr_space,
                     });
@@ -875,13 +873,14 @@ fn select_next_context(
 
                 for WorkStealingCandidate {
                     key,
-                    weight,
-                    context_ref,
                     mut guard,
                     addr_space,
                 } in stolen.drain(..)
                 {
-                    target_queue.queue.remove(&key);
+                    let (weight, context_ref) = match target_queue.queue.remove(&key) {
+                        Some(queue) => (queue.weight, queue.context_ref),
+                        None => unreachable!(),
+                    };
                     target_queue.total_weight = target_queue.total_weight.saturating_sub(weight);
                     guard.queue_key = None;
 
@@ -961,7 +960,7 @@ fn select_next_context(
                     ContextQueueValue {
                         vtime,
                         weight,
-                        context_ref: WeakContextRef(Arc::downgrade(&prev_context_lock)),
+                        context_ref: WeakContextRef(Arc::downgrade(prev_context_guard.rwlock())),
                     },
                 );
                 percpu
@@ -1098,7 +1097,7 @@ pub fn direct_switch_to(
             .borrow()
             .as_ref()
             .expect("no sched ctxt"),
-        &next_context,
+        &next_context_guard.rwlock(),
     );
 
     if !matches!(
@@ -1200,9 +1199,7 @@ unsafe fn switch_to(
     unsafe {
         percpu
             .switch_internals
-            .set_current_context(Arc::clone(ArcContextLockWriteGuard::rwlock(
-                &next_context_guard,
-            )));
+            .set_current_context(Arc::clone(next_context_guard.rwlock()));
     }
 
     // FIXME set the switch result in arch::switch_to instead
@@ -1290,8 +1287,6 @@ unsafe fn write_two_arcs(
 
 struct WorkStealingCandidate {
     key: ContextQueueKey,
-    weight: u64,
-    context_ref: WeakContextRef,
     guard: ArcContextLockWriteGuard,
     addr_space: Option<AddrSpaceSwitchReadGuard>,
 }

@@ -218,7 +218,7 @@ pub fn init(token: &mut CleanLockToken, kstack: Kstack) {
     let context_lock = Arc::new(ContextLock::new(context));
 
     let context_ref = ContextRef(Arc::clone(&context_lock));
-    contexts_mut(token.token().downgrade()).insert(context_ref.clone());
+    contexts_mut(token.token().downgrade()).insert(context_ref);
     // Set this as current context and idle context, but don't treat it as regular context queue
     unsafe {
         let percpu = PercpuBlock::current();
