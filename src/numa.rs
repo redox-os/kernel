@@ -1,7 +1,7 @@
 use alloc::string::String;
 use core::slice;
 
-use crate::{cpu_set::LogicalCpuId, percpu};
+use crate::percpu;
 use bitfield::Bit;
 use rmm::{Arch, BumpAllocator, MemoryArea, PhysicalAddress};
 use spin::once::Once;

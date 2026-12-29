@@ -2,17 +2,17 @@ use alloc::sync::Arc;
 use core::{mem, num::NonZeroUsize};
 
 use rmm::Arch;
-use syscall::data::GlobalSchemes;
+use syscall::{data::GlobalSchemes, Exception};
 
 use crate::{
     context::{
         context::SyscallFrame,
         file::{FileDescription, FileDescriptor, InternalFlags, KernelSchemeRef},
         memory::{AddrSpace, AddrSpaceWrapper, Grant, PageSpan},
-        ContextRef,
+        Context,
     },
     event,
-    sync::{CleanLockToken, RwLock, RwLockWriteGuard},
+    sync::{CleanLockToken, RwLock},
     syscall::flag::{EventFlags, O_CREAT, O_RDWR},
 };
 
@@ -34,9 +34,9 @@ use super::usercopy::UserSliceWo;
 /// SAFETY: Returns Never type, all things that implement `Drop` must be dropped manually before calling this to prevent memory leak.
 ///
 pub fn exit_this_context(excp: Option<syscall::Exception>, token: &mut CleanLockToken) -> ! {
-    let context_lock = Arc::clone(&*context::current());
-    let context_files = { exit_context_pre(&mut context_lock.write(token.token())) };
-    exit_context(excp, context_lock, context_files, token);
+    let context_files = { exit_context_pre(&mut context::current_mut()) };
+    exit_context(context_files, token);
+    exit_context_post(&mut context::current_mut(), excp);
     context::switch(token);
     unreachable!();
 }
@@ -44,9 +44,8 @@ pub fn exit_this_context(excp: Option<syscall::Exception>, token: &mut CleanLock
 /// Prepare the context for exiting. The context address space is taken out so
 /// it will never switch to userspace while [`exit_context`] close fds later.
 pub fn exit_context_pre(
-    context: &mut RwLockWriteGuard<'_, crate::sync::L4, context::Context>,
-) -> (Option<AddrSpaceWrapper>, FdTbl) {
-    let (context, token) = context.token_split();
+    context: &mut Context,
+) -> (Option<AddrSpaceWrapper>, FdTbl, Option<NonZeroUsize>) {
     let close_files = Arc::try_unwrap(mem::take(&mut context.files))
         .map_or_else(|_| FdTbl::new(), RwLock::into_inner);
     let addrspace_opt = context
@@ -54,13 +53,15 @@ pub fn exit_context_pre(
         .and_then(|a| Arc::try_unwrap(a).ok());
     drop(mem::replace(&mut context.syscall_head, SyscallFrame::Dummy));
     drop(mem::replace(&mut context.syscall_tail, SyscallFrame::Dummy));
-    (addrspace_opt, close_files)
+    (addrspace_opt, close_files, context.owner_proc_id)
 }
 
 pub fn exit_context(
-    excp: Option<syscall::Exception>,
-    context_lock: Arc<RwLock<crate::sync::L4, context::Context>>,
-    (addrspace_opt, mut close_files): (Option<AddrSpaceWrapper>, FdTbl),
+    (addrspace_opt, mut close_files, owner): (
+        Option<AddrSpaceWrapper>,
+        FdTbl,
+        Option<NonZeroUsize>,
+    ),
     token: &mut CleanLockToken,
 ) {
     // Files must be closed while context is valid so that messages can be passed
@@ -68,13 +69,6 @@ pub fn exit_context(
     if let Some(addrspace) = addrspace_opt {
         addrspace.into_drop(token);
     }
-    // TODO: Should status == Status::HardBlocked be handled differently?
-    let owner = {
-        let mut guard = context_lock.write(token.token());
-        guard.status = context::Status::Dead { excp };
-
-        guard.owner_proc_id
-    };
     if let Some(owner) = owner {
         event::trigger(
             GlobalSchemes::Proc.scheme_id(),
@@ -84,6 +78,11 @@ pub fn exit_context(
         );
     }
     drop(close_files);
+}
+
+pub fn exit_context_post(context: &mut Context, excp: Option<Exception>) {
+    // TODO: Should status == Status::HardBlocked be handled differently?
+    context.status = context::Status::Dead { excp };
 }
 
 pub fn mprotect(
@@ -247,9 +246,8 @@ pub unsafe fn usermode_bootstrap(bootstrap: &Bootstrap, token: &mut CleanLockTok
 
     // Start in a minimal environment without any stack.
 
-    let ctx = context::current();
-    let mut lock = ctx.write(token.token());
-    let regs = &mut lock
+    let mut lock = context::current_mut();
+    let regs = lock
         .regs_mut()
         .expect("bootstrap needs registers to be available");
     {
@@ -268,9 +266,7 @@ unsafe fn bootstrap_mem(bootstrap: &crate::startup::Bootstrap) -> &'static [u8] 
 }
 
 fn insert_fd(scheme_ref: KernelSchemeRef, number: usize, token: &mut CleanLockToken) -> usize {
-    let current_lock = context::current();
-    let mut current = current_lock.read(token.token());
-    let (context, mut token) = current.token_split();
+    let context = context::current_ref();
     context
         .files
         .write(token.token())
@@ -294,7 +290,7 @@ fn insert_fd(scheme_ref: KernelSchemeRef, number: usize, token: &mut CleanLockTo
                     internal_flags: InternalFlags::empty(),
                 })),
             },
-            &mut token,
+            &mut token.downgrade(),
         )
         .expect("failed to insert fd to current context")
         .get()

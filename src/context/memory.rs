@@ -5,11 +5,12 @@ use alloc::{
 };
 use arrayvec::ArrayVec;
 use core::{
+    cell::Ref,
     cmp,
     fmt::Debug,
     mem::ManuallyDrop,
     num::NonZeroUsize,
-    ops::{Bound, Deref},
+    ops::Bound,
     sync::atomic::{AtomicU32, Ordering},
 };
 use rmm::{Arch as _, FrameAllocator, FrameCount, PageFlush};
@@ -18,7 +19,7 @@ use syscall::{error::*, flag::MapFlags, GrantFlags, MunmapFlags, NumaMemoryPolic
 
 use crate::{
     context::file::LockedFileDescription,
-    cpu_set::LogicalCpuSet,
+    cpu_set::{LogicalCpuId, LogicalCpuSet},
     memory::{
         deallocate_contiguous, deallocate_frame, get_page_info, init_frame, the_zeroed_frame,
         AddRefError, Enomem, Frame, Page, PageFlags, PageInfo, PageMapper, RaiiFrame, RefCount,
@@ -112,14 +113,12 @@ impl UnmapResult {
 #[derive(Debug)]
 pub struct AddrSpaceWrapper {
     pub inner: RwLock<L5, AddrSpace>,
-    pub tlb_ack: AtomicU32,
     pub used_by: LogicalCpuSet,
 }
 impl AddrSpaceWrapper {
     pub fn new() -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
             inner: RwLock::new(AddrSpace::new()?),
-            tlb_ack: AtomicU32::new(0),
             used_by: LogicalCpuSet::empty(),
         }))
     }
@@ -193,7 +192,7 @@ impl AddrSpaceWrapper {
 
         let _this_mapper = &mut guard.table.utable;
         let this_mapper = &mut guard.table.utable;
-        let mut this_flusher = Flusher::with_cpu_set(&self.used_by, &self.tlb_ack);
+        let mut this_flusher = Flusher::with_cpu_set(&self.used_by);
 
         for (grant_base, grant_info) in guard.grants.iter() {
             let new_grant = match grant_info.provider {
@@ -284,7 +283,7 @@ impl AddrSpaceWrapper {
         let guard = &mut *guard;
 
         let mapper = &mut guard.table.utable;
-        let mut flusher = Flusher::with_cpu_set(&self.used_by, &self.tlb_ack);
+        let mut flusher = Flusher::with_cpu_set(&self.used_by);
 
         // TODO: Remove allocation (might require BTreeMap::set_key or interior mutability).
         let regions = guard
@@ -354,7 +353,7 @@ impl AddrSpaceWrapper {
         let mut guard = self.acquire_write(token.downgrade());
         let guard = &mut *guard;
 
-        let mut flusher = Flusher::with_cpu_set(&self.used_by, &self.tlb_ack);
+        let mut flusher = Flusher::with_cpu_set(&self.used_by);
         AddrSpace::munmap_inner(
             &mut guard.grants,
             &mut guard.table.utable,
@@ -453,12 +452,11 @@ impl AddrSpaceWrapper {
     }
 }
 impl AddrSpace {
-    pub fn current() -> Result<Arc<AddrSpaceWrapper>> {
-        PercpuBlock::current()
-            .current_addrsp
-            .borrow()
-            .clone()
-            .ok_or(Error::new(ESRCH))
+    /// Obtain current context address, must be called without mutably borrowing current context.
+    #[cfg_attr(feature = "drop_panic", track_caller)]
+    pub fn current() -> Result<Ref<'static, Arc<AddrSpaceWrapper>>> {
+        Ref::filter_map(super::current_ref(), |s| s.addr_space.as_ref())
+            .map_err(|_| Error::new(ESRCH))
     }
 
     pub fn new() -> Result<Self> {
@@ -492,12 +490,12 @@ impl AddrSpace {
         let mut src_flusher;
         let mut src_opt = match src_opt {
             Some((aw, a)) => {
-                src_flusher = Flusher::with_cpu_set(&aw.used_by, &aw.tlb_ack);
+                src_flusher = Flusher::with_cpu_set(&aw.used_by);
                 Some((&mut a.grants, &mut a.table.utable, &mut src_flusher))
             }
             None => None,
         };
-        let mut dst_flusher = Flusher::with_cpu_set(&dst_lock.used_by, &dst_lock.tlb_ack);
+        let mut dst_flusher = Flusher::with_cpu_set(&dst_lock.used_by);
 
         let dst_base = match requested_dst_base {
             Some(base) if new_flags.contains(MapFlags::MAP_FIXED_NOREPLACE) => {
@@ -787,7 +785,7 @@ impl AddrSpace {
                     let mut notify_files = Self::munmap_inner(
                         &mut self.grants,
                         &mut self.table.utable,
-                        &mut Flusher::with_cpu_set(&dst_lock.used_by, &dst_lock.tlb_ack),
+                        &mut Flusher::with_cpu_set(&dst_lock.used_by),
                         requested_span,
                         unpin,
                     )?;
@@ -817,7 +815,7 @@ impl AddrSpace {
             selected_span.base,
             page_flags(flags),
             &mut self.table.utable,
-            &mut Flusher::with_cpu_set(&dst_lock.used_by, &dst_lock.tlb_ack),
+            &mut Flusher::with_cpu_set(&dst_lock.used_by),
         )?;
         self.grants.insert(grant);
 
@@ -854,7 +852,7 @@ impl AddrSpace {
 
 pub struct AddrSpaceSwitchReadGuard {
     pub lock: RwLockReadGuard<'static, L5, AddrSpace>,
-    pub arc: Arc<AddrSpaceWrapper>,
+    pub arc: &'static Arc<AddrSpaceWrapper>,
 }
 
 impl AddrSpaceSwitchReadGuard {
@@ -865,33 +863,30 @@ impl AddrSpaceSwitchReadGuard {
         // SAFETY: we erase the lifetime of the guard, but caller keep it alive as long as it hold the arc.
         unsafe { core::mem::transmute(guard) }
     }
+    #[inline]
+    unsafe fn erase_lifetime_arc(arc: &Arc<AddrSpaceWrapper>) -> &'static Arc<AddrSpaceWrapper> {
+        // SAFETY: we erase the lifetime of the guard, but caller keep it alive as long as it hold the arc.
+        unsafe { core::mem::transmute(arc) }
+    }
     #[cfg_attr(feature = "busy_panic", track_caller)]
-    pub fn try_read<'a, LP: Lower<L5> + 'a>(
+    pub unsafe fn try_read<'a, LP: Lower<L5> + 'a>(
         arc: &Arc<AddrSpaceWrapper>,
-        mut token: LockToken<'a, LP>,
+        token: LockToken<'a, LP>,
     ) -> Option<Self> {
         let guard = arc.inner.try_read(token)?;
         let lock = unsafe { Self::erase_lifetime(guard) };
-        Some(Self {
-            lock,
-            arc: arc.clone(),
-        })
+        let arc = unsafe { Self::erase_lifetime_arc(arc) };
+        Some(Self { lock, arc })
     }
     #[cfg_attr(feature = "busy_panic", track_caller)]
-    pub fn read<'a, LP: Lower<L5> + 'a>(
-        arc: Arc<AddrSpaceWrapper>,
+    pub unsafe fn read<'a, LP: Lower<L5> + 'a>(
+        arc: &Arc<AddrSpaceWrapper>,
         token: LockToken<'a, LP>,
     ) -> Self {
         let guard = arc.inner.read(token);
         let lock = unsafe { Self::erase_lifetime(guard) };
+        let arc = unsafe { Self::erase_lifetime_arc(arc) };
         Self { lock, arc }
-    }
-}
-impl Deref for AddrSpaceSwitchReadGuard {
-    type Target = RwLockReadGuard<'static, L5, AddrSpace>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.lock
     }
 }
 
@@ -1565,8 +1560,7 @@ impl Grant {
             let mut guard = src.addr_space_guard;
             let mut src_addrspace = &mut *guard;
             let mut src_flusher_state =
-                Flusher::with_cpu_set(&src.addr_space_lock.used_by, &src.addr_space_lock.tlb_ack)
-                    .detach();
+                Flusher::with_cpu_set(&src.addr_space_lock.used_by).detach();
             for dst_page in span.pages() {
                 let src_page = src.src_base.next_by(dst_page.offset_from(span.base));
 
@@ -2599,7 +2593,7 @@ pub fn try_correcting_page_tables(
     access: AccessMode,
     token: &mut CleanLockToken,
 ) -> Result<(), PfError> {
-    let Ok(addr_space) = AddrSpace::current() else {
+    let Ok(addr_space) = AddrSpace::current().map(|s| s.clone()) else {
         debug!("User page fault without address space being set.");
         return Err(PfError::Segv);
     };
@@ -2645,8 +2639,7 @@ impl<'a> PageFaultCtx<'a> {
     fn correct_once(self, token: &mut CleanLockToken) -> Result<Option<PageFlush<RmmA>>, PfError> {
         let faulting_page = self.faulting_page;
         let mut addr_space = self.addr_space_lock.acquire_write(token.downgrade());
-        let mut flusher =
-            Flusher::with_cpu_set(&self.addr_space_lock.used_by, &self.addr_space_lock.tlb_ack);
+        let mut flusher = Flusher::with_cpu_set(&self.addr_space_lock.used_by);
 
         let Some((grant_base, grant_info)) = addr_space.grants.contains(faulting_page) else {
             debug!("Lacks grant");
@@ -2791,15 +2784,14 @@ impl<'a> PageFaultCtx<'a> {
             .table
             .utable
             .translate(self.faulting_page.start_address())
-        {
-            if match self.access {
+            && match self.access {
                 AccessMode::Read => true,
                 AccessMode::Write => cur_flags.has_write(),
                 AccessMode::InstrFetch => cur_flags.has_execute(),
-            } {
-                // already mapped
-                return Ok(Some(PageFlush::new(self.faulting_page.start_address())));
             }
+        {
+            // already mapped
+            return Ok(Some(PageFlush::new(self.faulting_page.start_address())));
         }
 
         let src_page = src_base.next_by(self.faulting_page.offset_from(grant_base));
@@ -2845,10 +2837,8 @@ impl<'a> PageFaultCtx<'a> {
                         }
 
                         if let Some(old_frame) = old_frame {
-                            let mut foreign_flusher = Flusher::with_cpu_set(
-                                &foreign_address_space.used_by,
-                                &foreign_address_space.tlb_ack,
-                            );
+                            let mut foreign_flusher =
+                                Flusher::with_cpu_set(&foreign_address_space.used_by);
                             foreign_flusher.queue(old_frame, None, TlbShootdownActions::FREE);
                             foreign_flusher.flush();
                         }
@@ -2908,15 +2898,11 @@ impl<'a> PageFaultCtx<'a> {
                 .request_fmap(scheme_number, offset, 1, flags, token)
                 .unwrap();
 
-            let context_lock = Arc::clone(&*crate::context::current());
-            context_lock
-                .write(token.token())
-                .hard_block(HardBlockedReason::AwaitingMmap { file_ref });
+            crate::context::current_mut().hard_block(HardBlockedReason::AwaitingMmap { file_ref });
 
             super::switch(token);
 
-            let frame = context_lock
-                .write(token.token())
+            let frame = crate::context::current_mut()
                 .fmap_ret
                 .take()
                 .ok_or(PfError::NonfatalInternalError)?;
@@ -3069,12 +3055,10 @@ fn handle_free_action(base: Frame, phys_contiguous_count: Option<NonZeroUsize>) 
     }
 }
 #[derive(Debug)]
-struct FlusherState<'addrsp> {
+struct FlusherState {
     // TODO: what capacity?
     pagequeue: ArrayVec<PageQueueEntry, 32>,
     dirty: bool,
-
-    ackword: &'addrsp AtomicU32,
 }
 
 #[derive(Debug)]
@@ -3090,29 +3074,29 @@ enum PageQueueEntry {
 }
 
 #[derive(Debug)]
-pub struct Flusher<'a, 'addrsp> {
+pub struct Flusher<'a> {
     active_cpus: &'a LogicalCpuSet,
-    state: FlusherState<'addrsp>,
+    state: FlusherState,
 }
 
-impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
-    fn with_cpu_set(set: &'a LogicalCpuSet, ackword: &'addrsp AtomicU32) -> Self {
+const TLB_BATCH_SIZE: usize = 32;
+
+impl<'a> Flusher<'a> {
+    fn with_cpu_set(set: &'a LogicalCpuSet) -> Self {
         Self {
             active_cpus: set,
             state: FlusherState {
                 pagequeue: ArrayVec::new(),
                 dirty: false,
-                ackword,
             },
         }
     }
-    fn detach(mut self) -> FlusherState<'addrsp> {
+    fn detach(mut self) -> FlusherState {
         static DUMMY: AtomicU32 = AtomicU32::new(0);
         let state = core::mem::replace(
             &mut self.state,
             FlusherState {
                 pagequeue: ArrayVec::new(),
-                ackword: &DUMMY,
                 dirty: false,
             },
         );
@@ -3128,46 +3112,46 @@ impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
             return;
         }
 
-        self.state.ackword.store(0, Ordering::SeqCst);
-
-        let mut affected_cpu_count = 0;
-
         let current_cpu_id = crate::cpu_id();
+        let mut targets = ArrayVec::new();
+        let mut needs_local_flush = self.active_cpus.contains(current_cpu_id);
+        let my_percpu = PercpuBlock::current();
+
+        let mut wait_batch = |targets: &mut ArrayVec<(LogicalCpuId, usize), { TLB_BATCH_SIZE }>| {
+            if needs_local_flush {
+                rmm::PageFlushAll::<RmmA>::new().flush();
+                needs_local_flush = false;
+            }
+
+            for (cpu_id, target_ack) in targets.drain(..) {
+                let target_percpu = crate::percpu::get_percpu_block(cpu_id).unwrap();
+                loop {
+                    let ack = target_percpu.tlb_ack.load(Ordering::Acquire);
+                    let behind = target_ack.wrapping_sub(ack).cast_signed();
+                    if behind <= 0 {
+                        break;
+                    }
+                    my_percpu.maybe_handle_tlb_shootdown();
+                    core::hint::spin_loop();
+                }
+            }
+        };
 
         for cpu_id in self.active_cpus.iter() {
             if cpu_id == current_cpu_id {
                 continue;
             }
 
-            crate::percpu::shootdown_tlb_ipi(Some(cpu_id));
-
-            core::sync::atomic::fence(Ordering::SeqCst);
-
-            if self.active_cpus.contains(cpu_id) {
-                affected_cpu_count += 1;
+            if let Some(target_ack) = crate::percpu::shootdown_tlb_ipi(Some(cpu_id))
+                && self.active_cpus.contains(cpu_id)
+            {
+                while targets.try_push((cpu_id, target_ack)).is_err() {
+                    wait_batch(&mut targets);
+                }
             }
         }
 
-        if self.active_cpus.contains(current_cpu_id) {
-            rmm::PageFlushAll::<RmmA>::new().flush();
-        }
-
-        #[cfg(target_arch = "aarch64")]
-        let mut stall_watch = crate::arch::misc::StallWatch::start(2);
-
-        while self.state.ackword.load(Ordering::SeqCst) < affected_cpu_count {
-            PercpuBlock::current().maybe_handle_tlb_shootdown();
-            #[cfg(target_arch = "aarch64")]
-            if stall_watch.stalled() {
-                error!(
-                    "TLB shootdown stalled on CPU {}: acknowledgements {}/{}",
-                    current_cpu_id,
-                    self.state.ackword.load(Ordering::SeqCst),
-                    affected_cpu_count
-                );
-            }
-            core::hint::spin_loop();
-        }
+        wait_batch(&mut targets);
 
         for entry in pages {
             match entry {
@@ -3185,7 +3169,7 @@ impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
         }
     }
 }
-impl GenericFlusher for Flusher<'_, '_> {
+impl GenericFlusher for Flusher<'_> {
     fn queue(
         &mut self,
         frame: Frame,
@@ -3210,7 +3194,7 @@ impl GenericFlusher for Flusher<'_, '_> {
         self.state.pagequeue.push(entry);
     }
 }
-impl Drop for Flusher<'_, '_> {
+impl Drop for Flusher<'_> {
     fn drop(&mut self) {
         self.flush();
     }

@@ -1,13 +1,9 @@
 use alloc::collections::VecDeque;
 
 use crate::{
-    event,
     scheme::SchemeId,
     sync::{CleanLockToken, LockToken, Mutex, MutexGuard, L0, L1},
-    syscall::{
-        data::TimeSpec,
-        flag::{CLOCK_MONOTONIC, CLOCK_REALTIME},
-    },
+    syscall::flag::{CLOCK_MONOTONIC, CLOCK_REALTIME},
     time,
 };
 

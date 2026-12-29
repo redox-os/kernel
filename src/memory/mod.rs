@@ -9,8 +9,6 @@ use core::{
     sync::atomic::{AtomicU8, AtomicUsize, Ordering},
 };
 
-use alloc::sync::Arc;
-
 pub use kernel_mapper::KernelMapper;
 use spin::{once::Once, Mutex};
 use syscall::NumaMemoryPolicy;
@@ -20,7 +18,7 @@ use crate::{
     context::{
         self,
         memory::{AccessMode, PfError},
-        ContextLock,
+        ArcContextLockWriteGuard,
     },
     kernel_executable_offsets::{__usercopy_end, __usercopy_start},
     numa::{self, FreeListMask},
@@ -1426,22 +1424,20 @@ pub fn page_fault_handler(
             match context::memory::try_correcting_page_tables(faulting_page, mode, &mut token) {
                 Ok(()) => return Ok(()),
                 Err(PfError::Oom) => {
-                    let Some(ctx_lock) = find_newest_killable_context(&mut token) else {
+                    let Some(mut ctx_lock) = find_newest_killable_context(&mut token) else {
                         error!("OUT OF MEMORY! No more context to kill");
                         break;
                     };
-                    let mut ctx_guard = ctx_lock.write(token.token());
                     error!(
                         "OUT OF MEMORY! Killing PID {} ctx id {} {:?}",
-                        ctx_guard.pid, ctx_guard.debug_id, ctx_guard.name
+                        ctx_lock.pid, ctx_lock.debug_id, ctx_lock.name
                     );
-                    // cannot call exit_this_context as that would trigger context switch
-                    assert!(!context::is_current(&ctx_lock));
-                    ctx_guard.being_sigkilled = true;
-                    ctx_guard.status = context::Status::Runnable;
-                    let files = crate::syscall::exit_context_pre(&mut ctx_guard);
-                    drop(ctx_guard);
-                    crate::syscall::exit_context(None, ctx_lock, files, &mut token);
+                    ctx_lock.rwlock().set_request_killed();
+                    ctx_lock.status = context::Status::Runnable;
+                    let files = crate::syscall::exit_context_pre(&mut ctx_lock);
+                    crate::syscall::exit_context_post(&mut ctx_lock, None);
+                    drop(ctx_lock);
+                    crate::syscall::exit_context(files, &mut token);
                 }
                 Err(PfError::Segv | PfError::RecursionLimitExceeded) => break,
                 Err(PfError::NonfatalInternalError) => todo!(),
@@ -1457,22 +1453,24 @@ pub fn page_fault_handler(
     Err(Segv)
 }
 
-fn find_newest_killable_context(token: &mut CleanLockToken) -> Option<Arc<ContextLock>> {
+fn find_newest_killable_context(token: &mut CleanLockToken) -> Option<ArcContextLockWriteGuard> {
     let mut newest_ctx = None;
     let mut newest_pid = 0;
-    let cpu_id = Some(crate::cpu_id());
     {
-        let mut contexts_guard = context::contexts(token.downgrade());
-        let (contexts_guard, mut token_lock) = contexts_guard.token_split();
+        let contexts_guard = context::contexts(token.downgrade());
         for ctx_lock in contexts_guard.iter() {
-            let ctx_guard = ctx_lock.read(token_lock.token());
-            if ctx_guard.being_sigkilled || ctx_guard.running || ctx_guard.euid == 0 {
+            if ctx_lock.is_kill_requested() {
+                continue;
+            }
+            let Some(ctx_guard) = (unsafe { ctx_lock.try_write_arc() }) else {
+                continue;
+            };
+            if ctx_guard.euid == 0 {
                 continue;
             }
             if ctx_guard.pid > newest_pid {
                 newest_pid = ctx_guard.pid;
-                drop(ctx_guard);
-                newest_ctx = Some(ctx_lock.0.clone());
+                newest_ctx = Some(ctx_guard);
             }
         }
     }

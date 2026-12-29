@@ -1,5 +1,4 @@
 use core::{
-    array,
     fmt::Display,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -18,6 +17,7 @@ pub struct LogicalCpuId(u32);
 
 impl LogicalCpuId {
     pub const BSP: Self = Self::new(0);
+    pub const NONE: Self = Self::new(u32::MAX);
 
     pub fn next() -> Self {
         let id = CPU_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -30,6 +30,18 @@ impl LogicalCpuId {
     }
     pub const fn get(self) -> u32 {
         self.0
+    }
+}
+
+impl From<LogicalCpuId> for u32 {
+    fn from(val: LogicalCpuId) -> Self {
+        val.0
+    }
+}
+
+impl From<u32> for LogicalCpuId {
+    fn from(value: u32) -> Self {
+        Self(value)
     }
 }
 
@@ -133,6 +145,6 @@ pub type RawMask = [usize; CPU_SET_WORDS];
 
 impl From<CpuSet> for LogicalCpuSet {
     fn from(value: CpuSet) -> Self {
-        LogicalCpuSet(value.raw().map(|e| AtomicUsize::new(e)))
+        LogicalCpuSet(value.raw().map(AtomicUsize::new))
     }
 }

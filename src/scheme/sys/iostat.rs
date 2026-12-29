@@ -25,7 +25,9 @@ fn inner(fpath_user: UserSliceRw, token: &mut CleanLockToken) -> Result<Vec<u8>>
             let mut contexts = context::contexts(token.downgrade());
             let (contexts, mut token) = contexts.token_split();
             for context_ref in contexts.iter() {
-                let mut current = context_ref.read(token.token());
+                let Some(mut current) = context_ref.try_read(token.token()) else {
+                    continue;
+                };
                 let (context, mut token) = current.token_split();
                 rows.push((
                     context.pid,
@@ -113,8 +115,13 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
         .and_then(|fpath_user| inner(fpath_user, token));
 
     {
-        let addr_space = AddrSpace::current()?;
-        let res = addr_space.munmap(PageSpan::new(fpath_page, page_count.get()), false, token)?;
+        let res = {
+            AddrSpace::current()?.munmap(
+                PageSpan::new(fpath_page, page_count.get()),
+                false,
+                token,
+            )?
+        };
         handle_notify_files(res, token);
     }
 

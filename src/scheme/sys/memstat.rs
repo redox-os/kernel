@@ -2,7 +2,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use core::{fmt::Write, num::NonZeroUsize, str};
+use core::{num::NonZeroUsize, str};
 
 use crate::{
     context::{
@@ -10,7 +10,6 @@ use crate::{
         memory::{AddrSpace, Grant, GrantFileRef, PageSpan, Provider},
     },
     memory::{Page, PAGE_SIZE},
-    scheme::SchemeId,
     sync::CleanLockToken,
     syscall::{
         error::Result,
@@ -43,7 +42,9 @@ fn inner_maps(fpath_user: UserSliceRw, token: &mut CleanLockToken) -> Result<Vec
         let (contexts, mut token) = contexts.token_split();
 
         for context_ref in contexts.iter() {
-            let context = context_ref.read(token.token());
+            let Some(context) = context_ref.try_read(token.token()) else {
+                continue;
+            };
             let pid: usize = context.pid.into();
             let addr_space = context.addr_space().cloned();
             drop(context);
@@ -119,12 +120,11 @@ fn inner_maps(fpath_user: UserSliceRw, token: &mut CleanLockToken) -> Result<Vec
 
                 if let Ok(path_len) =
                     scheme.kfpath(number, fpath_user.reinterpret_unchecked(), token)
+                    && fpath_user.copy_to_slice(&mut fpath_kernel).is_ok()
                 {
-                    if fpath_user.copy_to_slice(&mut fpath_kernel).is_ok() {
-                        path_str = core::str::from_utf8(&fpath_kernel[..path_len])
-                            .unwrap_or("?")
-                            .to_string();
-                    }
+                    path_str = core::str::from_utf8(&fpath_kernel[..path_len])
+                        .unwrap_or("?")
+                        .to_string();
                 }
             }
         }
@@ -174,9 +174,13 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
         .and_then(|fpath_user| inner_maps(fpath_user, token));
 
     {
-        let addr_space = AddrSpace::current()?;
-        let unmap_res =
-            addr_space.munmap(PageSpan::new(fpath_page, page_count.get()), false, token)?;
+        let unmap_res = {
+            AddrSpace::current()?.munmap(
+                PageSpan::new(fpath_page, page_count.get()),
+                false,
+                token,
+            )?
+        };
         context::memory::handle_notify_files(unmap_res, token);
     }
 

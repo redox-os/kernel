@@ -4,6 +4,7 @@
 
 extern crate syscall;
 
+use alloc::sync::Arc;
 use syscall::O_FCNTL_MASK;
 
 pub use self::syscall::{
@@ -16,13 +17,13 @@ use self::{
     data::{Map, TimeSpec},
     debug::{debug_end, debug_start},
     error::{Error, Result, EINVAL, ENOSYS},
-    flag::{CallFlags, EventFlags, MapFlags, RwFlags},
+    flag::{CallFlags, EventFlags, MapFlags},
     number::*,
     usercopy::UserSlice,
 };
 
 use crate::{
-    context::{file::FileDescription, memory::AddrSpace},
+    context::memory::AddrSpace,
     percpu::PercpuBlock,
     scheme::{
         memory::{MemoryScheme, MemoryType},
@@ -76,74 +77,26 @@ pub fn syscall(
         let fd = FileHandle::from(b);
         //SYS_* is declared in kernel/syscall/src/number.rs
         match a {
-            SYS_WRITE2 => file_op_generic_ext(
-                fd,
-                token,
-                |_, desc| (desc.number, desc.flags),
-                |scheme, (desc_number, desc_flags), token| {
-                    let flags = if f == usize::MAX {
-                        None
-                    } else {
-                        Some(
-                            u32::try_from(f)
-                                .ok()
-                                .and_then(RwFlags::from_bits)
-                                .ok_or(Error::new(EINVAL))?,
-                        )
-                    };
-                    scheme.kwriteoff(
-                        desc_number,
-                        UserSlice::ro(c, d)?,
-                        e as u64,
-                        flags.map_or(desc_flags, |f| FileDescription::rw_flags(desc_flags, f)),
-                        desc_flags,
-                        token,
-                    )
-                },
-            ),
+            SYS_WRITE2 => sys_write2(fd, UserSlice::ro(c, d)?, e as u64, f, token),
             SYS_WRITE => sys_write(fd, UserSlice::ro(c, d)?, token),
             SYS_FMAP => {
-                let addrspace = AddrSpace::current()?;
                 let map = unsafe { UserSlice::ro(c, d)?.read_exact::<Map>()? };
                 if b == !0 {
                     MemoryScheme::fmap_anonymous(
-                        &addrspace,
+                        &*AddrSpace::current()?,
                         &map,
                         false,
                         MemoryType::Writeback,
                         token,
                     )
                 } else {
+                    let addrsp = Arc::clone(&*AddrSpace::current()?);
                     file_op_generic(fd, token, |scheme, number, token| {
-                        scheme.kfmap(number, &addrspace, &map, false, token)
+                        scheme.kfmap(number, &addrsp, &map, false, token)
                     })
                 }
             }
-            SYS_READ2 => file_op_generic_ext(
-                fd,
-                token,
-                |_, desc| (desc.number, desc.flags),
-                |scheme, (desc_number, desc_flags), token| {
-                    let flags = if f == usize::MAX {
-                        None
-                    } else {
-                        Some(
-                            u32::try_from(f)
-                                .ok()
-                                .and_then(RwFlags::from_bits)
-                                .ok_or(Error::new(EINVAL))?,
-                        )
-                    };
-                    scheme.kreadoff(
-                        desc_number,
-                        UserSlice::wo(c, d)?,
-                        e as u64,
-                        flags.map_or(desc_flags, |f| FileDescription::rw_flags(desc_flags, f)),
-                        desc_flags,
-                        token,
-                    )
-                },
-            ),
+            SYS_READ2 => sys_read2(fd, UserSlice::wo(c, d)?, e as u64, f, token),
             SYS_READ => sys_read(fd, UserSlice::wo(c, d)?, token),
             SYS_FPATH => file_op_generic(fd, token, |scheme, number, token| {
                 scheme.kfpath(number, UserSlice::wo(c, d)?, token)
@@ -247,7 +200,7 @@ pub fn syscall(
     let percpu = PercpuBlock::current();
     percpu.inside_syscall.set(false);
 
-    if percpu.switch_internals.being_sigkilled.get() {
+    if crate::context::current_ref().rwlock().is_kill_requested() {
         exit_this_context(None, token);
     }
 
