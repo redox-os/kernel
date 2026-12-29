@@ -25,7 +25,7 @@ use crate::arch::interrupt::{available_irqs_iter, irq::acknowledge, is_reserved,
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use crate::dtb::irqchip::{acknowledge, available_irqs_iter, is_reserved, set_reserved, IRQ_CHIP};
 use crate::{
-    cpu_set::LogicalCpuId,
+    cpu_set::{LogicalCpuId, MAX_CPU_COUNT},
     event,
     sync::{CleanLockToken, RwLock, L1},
     syscall::{
@@ -111,25 +111,10 @@ pub struct IrqScheme;
 
 impl IrqScheme {
     pub fn init() {
-        let cpus = if cfg!(all(
-            feature = "acpi",
-            any(target_arch = "x86", target_arch = "x86_64")
-        )) {
-            use crate::acpi::madt::{madt, MadtEntry};
-
-            match madt() {
-                Some(madt) => madt
-                    .iter()
-                    .filter_map(|entry| match entry {
-                        MadtEntry::LocalApic(apic) => Some(apic.processor),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>(),
-                None => {
-                    warn!("no MADT found, defaulting to 1 CPU");
-                    vec![0]
-                }
-            }
+        let cpus = if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
+            // All CPUs have been started by now.
+            const _: () = assert!(MAX_CPU_COUNT <= u8::MAX as u32);
+            (0..crate::cpu_count() as u8).collect()
         } else {
             vec![0]
         };
