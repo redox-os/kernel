@@ -678,8 +678,8 @@ pub struct ArcRwLockWriteGuard<L: Level + 'static, T> {
 }
 
 impl<L: Level, T> ArcRwLockWriteGuard<L, T> {
-    pub fn rwlock(s: &Self) -> &Arc<RwLock<L, T>> {
-        &s.rwlock
+    pub fn rwlock(&self) -> &Arc<RwLock<L, T>> {
+        &self.rwlock
     }
 }
 

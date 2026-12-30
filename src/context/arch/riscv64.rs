@@ -143,10 +143,6 @@ pub unsafe fn empty_cr3() -> rmm::PhysicalAddress {
 pub unsafe fn switch_to(prev: &mut super::Context, next: &mut super::Context) {
     unsafe {
         // FIXME floating point
-        PercpuBlock::current()
-            .new_addrsp_tmp
-            .set(next.addr_space.clone());
-
         switch_to_inner(&mut prev.arch, &mut next.arch);
     }
 }

@@ -60,7 +60,7 @@ pub unsafe fn init(dtb: Option<(usize, usize)>) {
         }
     });
     if !initialized {
-        println!("DTB_BINARY INIT TWICE!");
+        error!("DTB_BINARY INIT TWICE!");
     }
 }
 

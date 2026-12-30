@@ -101,12 +101,12 @@ fn initialize_conduit(conduit: Conduit, source: &str) {
 /// trees expose `arm,psci-0.2` or newer and use the standardized IDs.
 pub fn init(fdt: &Fdt<'_>) {
     let Some(node) = fdt.all_compatible(&["arm,psci-1.0", "arm,psci-0.2"]).next() else {
-        warn!("PSCI v0.2+ node not found; reset and power-off are unavailable");
+        warn!("PSCI v0.2+ node not found");
         return;
     };
 
     if !matches!(node.property::<Status>(), None | Some(Status::OKAY)) {
-        warn!("PSCI node is disabled; reset and power-off are unavailable");
+        warn!("PSCI node is disabled");
         return;
     }
 
