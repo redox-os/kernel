@@ -6,7 +6,12 @@ use alloc::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Weak},
 };
-use core::{cell::Ref, cmp::Reverse, num::NonZeroUsize, ops::Deref};
+use core::{
+    cell::Ref,
+    cmp::Reverse,
+    num::{NonZeroU128, NonZeroUsize},
+    ops::Deref,
+};
 use syscall::MAX_CPU_COUNT;
 
 use crate::{
@@ -94,7 +99,7 @@ pub struct ContextQueueValue {
 #[derive(Debug)]
 pub struct RunContextData {
     queue: BTreeMap<ContextQueueKey, ContextQueueValue>,
-    timers: BTreeSet<(u128, WeakContextRef)>, // (wake, context)
+    timers: BTreeSet<(NonZeroU128, WeakContextRef)>, // (wake, context)
     v: u64,
     total_weight: u64,
     min_vtime: u64,
@@ -218,7 +223,7 @@ pub fn init(token: &mut CleanLockToken, kstack: Kstack) {
     let context_lock = Arc::new(ContextLock::new(context));
 
     let context_ref = ContextRef(Arc::clone(&context_lock));
-    contexts_mut(token.token().downgrade()).insert(context_ref.clone());
+    contexts_mut(token.token().downgrade()).insert(context_ref);
     // Set this as current context and idle context, but don't treat it as regular context queue
     unsafe {
         let percpu = PercpuBlock::current();

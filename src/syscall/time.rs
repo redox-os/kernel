@@ -34,7 +34,7 @@ pub fn nanosleep(
     }
 
     let start = time::monotonic(token);
-    let end = start + req.to_nanos();
+    let end = start.saturating_add(req.to_nanos_checked()?);
 
     {
         let context_lock = context::current();
@@ -44,7 +44,7 @@ pub fn nanosleep(
             return Err(Error::new(EINTR));
         }
         let mut context = context.upgrade();
-        context.wake = Some(end);
+        context.set_wake(end);
         context.block("nanosleep");
     }
 

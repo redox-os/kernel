@@ -1752,8 +1752,8 @@ impl KernelScheme for UserScheme {
                 address.span(),
                 token,
                 DEF_ALLOW_DIRECT_SWITCH,
-            )?
-            .into_regular();
+            )
+            .and_then(|res| res.into_regular());
         address.release(token)?;
         result
     }
@@ -1786,8 +1786,8 @@ impl KernelScheme for UserScheme {
                 address.span(),
                 token,
                 DEF_ALLOW_DIRECT_SWITCH,
-            )?
-            .into_regular();
+            )
+            .and_then(|res| res.into_regular());
         address.release(token)?;
 
         result
@@ -1821,8 +1821,8 @@ impl KernelScheme for UserScheme {
                 address.span(),
                 token,
                 DEF_ALLOW_DIRECT_SWITCH,
-            )?
-            .into_regular();
+            )
+            .and_then(|res| res.into_regular());
         address.release(token)?;
 
         result
@@ -1853,8 +1853,8 @@ impl KernelScheme for UserScheme {
                 address.span(),
                 token,
                 DEF_ALLOW_DIRECT_SWITCH,
-            )?
-            .into_regular();
+            )
+            .and_then(|res| res.into_regular());
         address.release(token)?;
         result.map(|_| ())
     }
