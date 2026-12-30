@@ -1,4 +1,5 @@
 use crate::{
+    arch::interrupt,
     context,
     scheme::acpi,
     sync::CleanLockToken,
@@ -6,16 +7,29 @@ use crate::{
     time,
 };
 
+/// How often [`kreset`] reads the status of a busy 8042 controller. This is about 0.1 s on real
+/// hardware, where a port read takes about a microsecond.
+const KBC_MAX_READS: usize = 100_000;
+
 pub unsafe fn kreset() -> ! {
     unsafe {
         info!("kreset");
 
         // 8042 reset
         {
-            println!("Reset with 8042");
             let mut port = Pio::<u8>::new(0x64);
-            while port.readf(2) {}
-            port.write(0xFE);
+            // Bit 1 means that the controller is busy. All bits are set when there is no controller,
+            // for example on a minimal VMM. Don't wait forever in either case.
+            let ready = (0..KBC_MAX_READS)
+                .map(|_| port.read())
+                .take_while(|status| *status != 0xFF)
+                .any(|status| status & 2 == 0);
+            if ready {
+                println!("Reset with 8042");
+                port.write(0xFE);
+            } else {
+                println!("No 8042 ready, reset with triple fault");
+            }
         }
 
         emergency_reset();
@@ -84,8 +98,22 @@ fn userspace_acpi_shutdown(token: &mut CleanLockToken) {
         // TODO: Waitpid with timeout? Because, what if the ACPI driver would crash?
         let _ = context::switch(token);
 
+        // System calls run with interrupts disabled. A wakeup from another CPU arrives as an IPI,
+        // and without it the driver could stay blocked on this CPU.
+        // The clock can depend on the timer interrupt too.
+        // We take the pending ones here.
+        //
+        // SAFETY: No locks and no references to per-CPU data are held here, so a handler may switch
+        // to another context, as this loop does itself. Interrupts are disabled again afterwards.
+        unsafe {
+            interrupt::enable_and_nop();
+            interrupt::disable();
+        }
+
+        // Without the KVM clock, the time can step back a little until a CPU has handled the timer
+        // interrupt.
         let current = time::monotonic(token);
-        if current - initial > time::NANOS_PER_SEC {
+        if current.saturating_sub(initial) > time::NANOS_PER_SEC {
             info!("Timeout reached, thus falling back to other shutdown methods.");
             return;
         }
