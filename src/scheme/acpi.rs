@@ -4,20 +4,20 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::sync::ordered::{Mutex, L4};
 use spin::Once;
 
-use syscall::data::GlobalSchemes;
 #[cfg(not(target_arch = "x86_64"))]
 use syscall::EOPNOTSUPP;
 
 use crate::{
     acpi::{RxsdtEnum, RXSDT_ENUM},
     context::file::InternalFlags,
-    scheme::{SchemeExt, StrOrBytes},
+    scheme::{FdArg, SchemeExt, StrOrBytes},
     sync::CleanLockToken,
 };
 
 use crate::syscall::{
+    data::GlobalSchemes,
     error::{Error, Result, EACCES, EBADFD, EINVAL, ENOENT},
-    flag::{AcpiVerb, CallFlags, EventFlags},
+    flag::{AcpiVerb, CallFlags, CapRights, EventFlags},
     usercopy::UserSliceRw,
 };
 
@@ -103,13 +103,14 @@ impl KernelScheme for AcpiScheme {
     }
     fn kopenat(
         &self,
-        id: usize,
+        id: FdArg,
         path: StrOrBytes,
         _flags: usize,
         _fcntl_flags: u32,
         caller: CallerCtx,
         _token: &mut CleanLockToken,
     ) -> Result<OpenResult> {
+        let id = id.fd;
         let bits = HandleBits::from_bits_retain(id);
 
         let new_bits = match path.as_bytes() {
@@ -133,19 +134,22 @@ impl KernelScheme for AcpiScheme {
         Ok(OpenResult::SchemeLocal(
             new_bits.bits(),
             InternalFlags::empty(),
+            syscall::CapRights::ALL,
+            syscall::FdType::default(),
         ))
     }
     fn kcall(
         &self,
-        fds: &[usize],
+        fds: &[FdArg],
         payload: UserSliceRw,
         flags: CallFlags,
         metadata: &[u64],
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        let [handle] = <&[usize; 1]>::try_from(fds)
-            .map_err(|_| Error::new(EINVAL))?
-            .map(HandleBits::from_bits_retain);
+        let [arg] = fds else {
+            return Err(Error::new(EINVAL));
+        };
+        let handle = HandleBits::from_bits_retain(arg.fd);
         let verb = metadata
             .first()
             .copied()

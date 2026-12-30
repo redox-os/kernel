@@ -2,7 +2,7 @@ use crate::{
     context::{
         self,
         context::{HardBlockedReason, LockedFdTbl, SignalState},
-        file::InternalFlags,
+        file::{FileDescriptor, InternalFlags},
         memory::{handle_notify_files, AddrSpace, AddrSpaceWrapper, Grant, PageSpan, UnmapVec},
         unblock_context, wakeup_context, Context, ContextLock, Status,
     },
@@ -10,7 +10,7 @@ use crate::{
     numa, ptrace,
     scheme::{
         memory::{MemoryScheme, MemoryType},
-        FileHandle, KernelScheme,
+        FdArg, FileHandle, KernelScheme,
     },
     sync::{CleanLockToken, LockToken, RwLock, L1, L4},
     syscall::{
@@ -41,7 +41,10 @@ use hashbrown::{
     hash_map::{DefaultHashBuilder, Entry},
     HashMap,
 };
-use syscall::{data::GlobalSchemes, CpuSet, Error, NumaMemoryPolicy};
+use syscall::{
+    data::{FdType, GlobalSchemes},
+    CapRights, CpuSet, Error, NumaMemoryPolicy,
+};
 
 fn read_from(dst: UserSliceWo, src: &[u8], offset: u64) -> Result<usize> {
     let avail_src = usize::try_from(offset)
@@ -627,7 +630,7 @@ impl KernelScheme for ProcScheme {
     }
     fn kcall(
         &self,
-        fds: &[usize],
+        fds: &[FdArg],
         payload: UserSliceRw,
         flags: CallFlags,
         metadata: &[u64],
@@ -636,7 +639,7 @@ impl KernelScheme for ProcScheme {
         if fds.len() != 1 {
             return Err(Error::new(EINVAL));
         }
-        let id = fds[0];
+        let id = fds[0].fd;
         // TODO: simplify
         let handle = {
             let handles = HANDLES.read(token.token());
@@ -746,7 +749,9 @@ impl KernelScheme for ProcScheme {
                             O_RDWR,
                             token,
                         )
-                        .map(|(r, fl)| OpenResult::SchemeLocal(r, fl))
+                        .map(|(r, fl)| {
+                            OpenResult::SchemeLocal(r, fl, CapRights::ALL, FdType::default())
+                        })
                 }
                 Handle {
                     kind: ContextHandle::OpenViaDup { owned: _ },
@@ -760,7 +765,9 @@ impl KernelScheme for ProcScheme {
                             O_RDWR,
                             token,
                         )
-                        .map(|(r, fl)| OpenResult::SchemeLocal(r, fl));
+                        .map(|(r, fl)| {
+                            OpenResult::SchemeLocal(r, fl, CapRights::ALL, FdType::default())
+                        });
                 }
 
                 Handle {
@@ -861,11 +868,14 @@ impl KernelScheme for ProcScheme {
                             let read_lock = addrspace.acquire_read(token.downgrade());
                             let (_, info) =
                                 read_lock.grants.contains(page).ok_or(Error::new(EINVAL))?;
-                            return Ok(OpenResult::External(
-                                info.file_ref()
+                            return Ok(OpenResult::External(FileDescriptor {
+                                description: info
+                                    .file_ref()
                                     .map(|r| Arc::clone(&r.description))
                                     .ok_or(Error::new(EBADF))?,
-                            ));
+                                cap_rights: CapRights::ALL,
+                                max_upward_depth: None,
+                            }));
                         }
 
                         _ => return Err(Error::new(EINVAL)),
@@ -877,16 +887,17 @@ impl KernelScheme for ProcScheme {
             },
             token,
         )
-        .map(|(r, fl)| OpenResult::SchemeLocal(r, fl))
+        .map(|(r, fl)| OpenResult::SchemeLocal(r, fl, CapRights::ALL, FdType::default()))
     }
     fn kfdwrite(
         &self,
-        id: usize,
-        descs: Vec<Arc<context::file::LockedFileDescription>>,
+        id: FdArg,
+        fds: Vec<FileDescriptor>,
         _flags: CallFlags,
         metadata: &[u64],
         token: &mut CleanLockToken,
     ) -> Result<usize> {
+        let id = id.fd;
         let context = {
             let mut handles = HANDLES.read(token.token());
             let (handles, _token) = handles.token_split();
@@ -911,15 +922,13 @@ impl KernelScheme for ProcScheme {
             file.close(token)?;
         }
 
-        let file = descs.first().unwrap();
+        let file = fds.first().unwrap();
         let mut context = context.write(token.token());
         let (context, mut token) = context.token_split();
         context
             .insert_file(
                 FileHandle(usize::try_from(*target_fd).map_err(|_| Error::new(EBADFD))?),
-                context::file::FileDescriptor {
-                    description: file.clone(),
-                },
+                file.clone(),
                 &mut token,
             )
             .ok_or(Error::new(EMFILE))?;
@@ -1604,7 +1613,7 @@ impl ContextHandle {
     }
     pub fn kcall(
         &self,
-        fds: &[usize],
+        fds: &[FdArg],
         payload: UserSliceRw,
         flags: CallFlags,
         metadata: &[u64],
@@ -1724,7 +1733,7 @@ impl ContextHandle {
                         };
 
                         let mut handles = HANDLES.write(token.token());
-                        let entry = handles.get_mut(&fds[0]).ok_or(Error::new(EBADF))?;
+                        let entry = handles.get_mut(&fds[0].fd).ok_or(Error::new(EBADF))?;
                         if let ContextHandle::Filetable { ref mut data, .. } = entry.kind {
                             *data = new_data;
                         }

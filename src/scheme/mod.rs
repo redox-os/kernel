@@ -17,15 +17,17 @@ use core::{
 use hashbrown::hash_map::{self, DefaultHashBuilder, HashMap};
 use spin::Once;
 use syscall::{
-    data::{GlobalSchemes, NewFdParams, StdFsCallMeta},
+    data::{FdType, GlobalSchemes, NewFdParams, StdFsCallMeta},
     error::*,
-    CallFlags, EventFlags, MunmapFlags, StdFsCallKind,
+    CallFlags, CapRights, EventFlags, MunmapFlags, StdFsCallKind,
 };
 
 use crate::{
     context::{
         self,
-        file::{FileDescription, InternalFlags, KernelSchemeRef, LockedFileDescription},
+        file::{
+            FileDescription, FileDescriptor, InternalFlags, KernelSchemeRef, LockedFileDescription,
+        },
         memory::AddrSpaceWrapper,
         ContextLock,
     },
@@ -306,16 +308,18 @@ impl KernelScheme for SchemeList {
         if let Some(inner) = inner_opt {
             let params = unsafe { user_buf.read_exact::<NewFdParams>()? };
 
-            return Ok(OpenResult::External(Arc::new(RwLock::new(
-                FileDescription {
-                    scheme_ref: KernelSchemeRef::User(inner),
-                    number: params.number,
-                    offset: params.offset,
-                    flags: params.flags as u32,
-                    internal_flags: InternalFlags::from_extra0(params.internal_flags)
-                        .ok_or(Error::new(EINVAL))?,
-                },
-            ))));
+            return Ok(OpenResult::External(FileDescriptor {
+                description: Arc::new(RwLock::new(FileDescription::new(
+                    params.offset,
+                    KernelSchemeRef::User(inner),
+                    params.number,
+                    params.flags as u32,
+                    InternalFlags::from_extra0(params.internal_flags).ok_or(Error::new(EINVAL))?,
+                    params.fd_type,
+                ))),
+                cap_rights: params.cap_rights,
+                max_upward_depth: None,
+            }));
         }
 
         const EXPECTED: &[u8] = b"create-scheme";
@@ -335,6 +339,8 @@ impl KernelScheme for SchemeList {
         Ok(OpenResult::SchemeLocal(
             scheme_id.get(),
             InternalFlags::empty(),
+            CapRights::ALL,
+            FdType::default(),
         ))
     }
 
@@ -395,14 +401,14 @@ impl KernelScheme for SchemeList {
     /// starting to read, which means the caller can easily detect EOF at either side.
     fn kcall(
         &self,
-        fds: &[usize],
+        fds: &[FdArg],
         payload: UserSliceRw,
         flags: CallFlags,
         metadata: &[u64],
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        let [id]: [usize; 1] = fds.try_into().map_err(|_| Error::new(EINVAL))?;
-        let inner = self.get_user_inner(id, token).ok_or(Error::new(EBADF))?;
+        let [id]: [FdArg; 1] = fds.try_into().map_err(|_| Error::new(EINVAL))?;
+        let inner = self.get_user_inner(id.fd, token).ok_or(Error::new(EBADF))?;
 
         // TODO: "verb"?
         if metadata.first().copied() != Some(0) {
@@ -422,10 +428,10 @@ impl KernelScheme for SchemeList {
 
         let wrote_all = if flags.contains(CallFlags::WRITE) {
             let write_buf = payload
-                .limit(num_write * size_of::<syscall::schemev2::Cqe>())
+                .limit(num_write * size_of::<syscall::schemev3::Cqe>())
                 .ok_or(Error::new(EINVAL))?;
             let num_wrote = inner.write(write_buf.reinterpret_unchecked(), token)?
-                / size_of::<syscall::schemev2::Cqe>();
+                / size_of::<syscall::schemev3::Cqe>();
             num_processed += num_wrote;
             num_wrote == num_write
         } else {
@@ -433,12 +439,12 @@ impl KernelScheme for SchemeList {
         };
         if wrote_all && flags.contains(CallFlags::READ) {
             let read_buf = payload
-                .limit(num_read * size_of::<syscall::schemev2::Sqe>())
+                .limit(num_read * size_of::<syscall::schemev3::Sqe>())
                 .ok_or(Error::new(EINVAL))?;
             let flags = 0; // TODO: allow specifying nonblock
             match inner.read(read_buf.reinterpret_unchecked(), flags, token) {
                 Ok(bytes_read) => {
-                    let num_read = bytes_read / size_of::<syscall::schemev2::Sqe>();
+                    let num_read = bytes_read / size_of::<syscall::schemev3::Sqe>();
                     num_processed += num_read;
                 }
                 Err(_e) if num_processed > 0 => (),
@@ -451,27 +457,27 @@ impl KernelScheme for SchemeList {
 
     fn kfdwrite(
         &self,
-        id: usize,
-        descs: Vec<Arc<LockedFileDescription>>,
+        id: FdArg,
+        fds: Vec<FileDescriptor>,
         flags: CallFlags,
         metadata: &[u64],
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        match self.get_user_inner(id, token) {
-            Some(inner) => inner.call_fdwrite(descs, flags, metadata, token),
+        match self.get_user_inner(id.fd, token) {
+            Some(inner) => inner.call_fdwrite(fds, flags, metadata, token),
             None => Err(Error::new(EBADF)),
         }
     }
 
     fn kfdread(
         &self,
-        id: usize,
+        id: FdArg,
         payload: UserSliceRw,
         flags: CallFlags,
         metadata: &[u64],
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        match self.get_user_inner(id, token) {
+        match self.get_user_inner(id.fd, token) {
             Some(inner) => inner.call_fdread(payload, flags, metadata, token),
             None => Err(Error::new(EBADF)),
         }
@@ -575,6 +581,18 @@ pub fn init_globals() {
     IrqScheme::init();
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FdCapCtx {
+    pub rights: CapRights,
+    pub max_upward_depth: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FdArg {
+    pub fd: usize,
+    pub cap_ctx: FdCapCtx,
+}
+
 #[allow(unused_variables)]
 pub trait KernelScheme: Send + Sync + 'static {
     fn scheme_root(&self, token: &mut CleanLockToken) -> Result<usize> {
@@ -583,7 +601,7 @@ pub trait KernelScheme: Send + Sync + 'static {
 
     fn kopenat(
         &self,
-        file: usize,
+        file: FdArg,
         path: StrOrBytes,
         flags: usize,
         fcntl_flags: u32,
@@ -738,7 +756,7 @@ pub trait KernelScheme: Send + Sync + 'static {
     }
     fn kcall(
         &self,
-        fds: &[usize],
+        fds: &[FdArg],
         payload: UserSliceRw,
         flags: CallFlags,
         metadata: &[u64],
@@ -748,7 +766,7 @@ pub trait KernelScheme: Send + Sync + 'static {
     }
     fn kstdfscall(
         &self,
-        fds: &[usize],
+        fds: &[FdArg],
         kind: StdFsCallKind,
         desc: Arc<LockedFileDescription>,
         payload: UserSliceRw,
@@ -760,8 +778,8 @@ pub trait KernelScheme: Send + Sync + 'static {
     }
     fn kfdwrite(
         &self,
-        id: usize,
-        descs: Vec<Arc<LockedFileDescription>>,
+        id: FdArg,
+        fds: Vec<FileDescriptor>,
         flags: CallFlags,
         metadata: &[u64],
         token: &mut CleanLockToken,
@@ -770,7 +788,7 @@ pub trait KernelScheme: Send + Sync + 'static {
     }
     fn kfdread(
         &self,
-        id: usize,
+        id: FdArg,
         payload: UserSliceRw,
         flags: CallFlags,
         metadata: &[u64],
@@ -781,7 +799,7 @@ pub trait KernelScheme: Send + Sync + 'static {
 
     fn translate_std_fs_call(
         &self,
-        fds: &[usize],
+        fds: &[FdArg],
         desc: Arc<LockedFileDescription>,
         payload: UserSliceRw,
         flags: CallFlags,
@@ -799,13 +817,13 @@ pub trait KernelScheme: Send + Sync + 'static {
         match kind {
             // Seems unlikely any kernel scheme will implement this. If so, it can be added back to
             // this trait.
-            Relpathat | Frenameat | Flinkat | Fchown | Unlinkat => Err(Error::new(EOPNOTSUPP)),
+            Relpathat | Renameat | Linkat | Fchown | Unlinkat => Err(Error::new(EOPNOTSUPP)),
 
             _ => {
                 if fds.len() != 1 {
                     return Err(Error::new(EINVAL));
                 }
-                let id = fds[0];
+                let id = fds[0].fd;
                 match kind {
                     Getdents => self.getdents(
                         id,
@@ -832,8 +850,8 @@ pub trait KernelScheme: Send + Sync + 'static {
 
 #[derive(Debug)]
 pub enum OpenResult {
-    SchemeLocal(usize, InternalFlags),
-    External(Arc<LockedFileDescription>),
+    SchemeLocal(usize, InternalFlags, CapRights, FdType),
+    External(FileDescriptor),
 }
 pub struct CallerCtx {
     pub pid: usize,

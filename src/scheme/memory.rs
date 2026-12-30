@@ -9,11 +9,12 @@ use crate::{
         memory::{handle_notify_files, AddrSpace, AddrSpaceWrapper, Grant, PageSpan, UnmapVec},
     },
     memory::{free_frames, used_frames, Frame, VirtualAddress, PAGE_SIZE},
+    scheme::FdArg,
     sync::CleanLockToken,
     syscall::{
         data::{Map, StatVfs},
         error::*,
-        flag::MapFlags,
+        flag::{CapRights, MapFlags},
         usercopy::{UserSliceRw, UserSliceWo},
     },
 };
@@ -197,13 +198,14 @@ impl KernelScheme for MemoryScheme {
     }
     fn kopenat(
         &self,
-        id: usize,
+        id: FdArg,
         user_buf: StrOrBytes,
         _flags: usize,
         _fcntl_flags: u32,
         ctx: CallerCtx,
         _token: &mut CleanLockToken,
     ) -> Result<OpenResult> {
+        let id = id.fd;
         if id != SCHEME_ROOT_ID {
             return Err(Error::new(EACCES));
         }
@@ -224,6 +226,8 @@ impl KernelScheme for MemoryScheme {
                 return Ok(OpenResult::SchemeLocal(
                     SCHEME_ROOT_ID,
                     InternalFlags::empty(),
+                    syscall::CapRights::ALL,
+                    syscall::FdType::default(),
                 ))
             }
 
@@ -263,11 +267,13 @@ impl KernelScheme for MemoryScheme {
         Ok(OpenResult::SchemeLocal(
             (handle_ty as usize) | ((mem_ty as usize) << 8) | (usize::from(flags.bits()) << 16),
             InternalFlags::empty(),
+            syscall::CapRights::ALL,
+            syscall::FdType::default(),
         ))
     }
     fn kcall(
         &self,
-        fds: &[usize],
+        fds: &[FdArg],
         payload: UserSliceRw,
         _flags: syscall::CallFlags,
         _metadata: &[u64],
@@ -276,7 +282,7 @@ impl KernelScheme for MemoryScheme {
         if fds.len() != 1 {
             return Err(Error::new(EINVAL));
         }
-        let id = fds[0];
+        let id = fds[0].fd;
         let (handle_ty, _, _) = u32::try_from(id)
             .ok()
             .and_then(from_raw)

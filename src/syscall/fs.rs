@@ -1,6 +1,6 @@
 //! Filesystem syscalls
 
-use core::num::NonZeroUsize;
+use core::{mem::offset_of, num::NonZeroUsize};
 
 use alloc::{string::String, sync::Arc, vec::Vec};
 
@@ -14,12 +14,12 @@ use crate::{
         },
     },
     memory::{Page, VirtualAddress, PAGE_SIZE},
-    scheme::{CallerCtx, FileHandle, KernelScheme, OpenResult, StrOrBytes},
+    scheme::{CallerCtx, FdArg, FdCapCtx, FileHandle, KernelScheme, OpenResult, StrOrBytes},
     sync::{CleanLockToken, LockToken, RwLock, L4},
-    syscall::{error::*, flag::*},
+    syscall::{data::TypedCapRights, error::*, flag::*},
 };
 
-use super::usercopy::{UserSliceRo, UserSliceRw, UserSliceWo};
+use super::usercopy::{UserSlice, UserSliceRo, UserSliceRw, UserSliceWo};
 
 fn with_current_ctx<T>(
     token: &mut CleanLockToken,
@@ -33,11 +33,13 @@ fn with_current_ctx<T>(
 
 pub fn file_op_generic<T>(
     fd: FileHandle,
+    required_caps: CapRights,
     token: &mut CleanLockToken,
     op: impl FnOnce(&dyn KernelScheme, usize, &mut CleanLockToken) -> Result<T>,
 ) -> Result<T> {
     file_op_generic_ext(
         fd,
+        required_caps,
         token,
         |_, desc| desc.number,
         |s, desc_number, token| op(s, desc_number, token),
@@ -45,12 +47,14 @@ pub fn file_op_generic<T>(
 }
 pub fn file_op_generic_ext<T, U>(
     fd: FileHandle,
+    required_caps: CapRights,
     token: &mut CleanLockToken,
     op_pre: impl FnOnce(&Arc<LockedFileDescription>, &FileDescription) -> U,
     op: impl FnOnce(&dyn KernelScheme, U, &mut CleanLockToken) -> Result<T>,
 ) -> Result<T> {
     let (desc, scheme) = with_current_ctx(token, |context, token| {
         let file = context.get_file(fd, token).ok_or(Error::new(EBADF))?;
+        file.cap_rights.require(required_caps)?;
         let desc = file.description.read(token.token());
         let desc_pre = op_pre(&file.description, &desc);
         let scheme = desc.scheme_ref.upgrade()?;
@@ -83,16 +87,29 @@ pub fn openat_into(
 ) -> Result<FileHandle> {
     let path_buf = copy_path_to_buf(raw_path, PATH_MAX)?;
 
-    let (caller_ctx, scheme, number) = with_current_ctx(token, |context, token| {
-        let caller_ctx = context.caller_ctx();
-        let pipe = context.get_file(fh, token).ok_or(Error::new(EBADF))?;
-        let desc = pipe.description.read(token.token());
-        Ok((caller_ctx, desc.scheme_ref.upgrade()?, desc.number))
-    })?;
+    let (caller_ctx, scheme, fd_arg, parent_fd_type) =
+        with_current_ctx(token, |context, token| {
+            let caller_ctx = context.caller_ctx();
+            let pipe = context.get_file(fh, token).ok_or(Error::new(EBADF))?;
+            pipe.cap_rights.require(CapRights::CAP_LOOKUP)?;
+            let desc = pipe.description.read(token.token());
+            Ok((
+                caller_ctx,
+                desc.scheme_ref.upgrade()?,
+                FdArg {
+                    fd: desc.number,
+                    cap_ctx: FdCapCtx {
+                        rights: pipe.cap_rights,
+                        max_upward_depth: pipe.max_upward_depth,
+                    },
+                },
+                *desc.fd_type(),
+            ))
+        })?;
 
-    let new_description = {
+    let fd = {
         let res = scheme.kopenat(
-            number,
+            fd_arg,
             StrOrBytes::from_str(&path_buf),
             flags,
             fcntl_flags,
@@ -101,28 +118,32 @@ pub fn openat_into(
         );
 
         match res? {
-            OpenResult::SchemeLocal(number, internal_flags) => {
-                Arc::new(RwLock::new(FileDescription {
-                    offset: 0,
-                    internal_flags,
-                    scheme_ref: scheme.downgrade(),
-                    number,
-                    flags: flags as u32,
-                }))
+            OpenResult::SchemeLocal(number, internal_flags, cap_rights, fd_type) => {
+                let cap_rights = if parent_fd_type == fd_type {
+                    cap_rights.restrict(fd_arg.cap_ctx.rights)
+                } else {
+                    cap_rights
+                };
+                FileDescriptor {
+                    description: Arc::new(RwLock::new(FileDescription::new(
+                        0,
+                        scheme.downgrade(),
+                        number,
+                        flags as u32,
+                        internal_flags,
+                        fd_type,
+                    ))),
+                    cap_rights,
+                    max_upward_depth: fd_arg.cap_ctx.max_upward_depth,
+                }
             }
-            OpenResult::External(desc) => desc,
+            OpenResult::External(file) => file,
         }
     };
 
     with_current_ctx(token, |context, token| {
         context
-            .insert_file(
-                new_fd,
-                FileDescriptor {
-                    description: new_description,
-                },
-                token,
-            )
+            .insert_file(new_fd, fd, token)
             .ok_or(Error::new(EEXIST))
     })
 }
@@ -145,28 +166,44 @@ fn duplicate_file(
     if user_buf.is_empty() {
         return Ok(FileDescriptor {
             description: Arc::clone(&file.description),
+            cap_rights: file.cap_rights,
+            max_upward_depth: file.max_upward_depth,
         });
     }
 
+    file.cap_rights.require(CapRights::CAP_FD_READ)?;
     let description = { file.description.read(token.token()) };
     let scheme = description.scheme_ref.upgrade()?;
-    let (number, flags) = (description.number, description.flags);
+    let (number, flags, parent_fd_type) = (
+        description.number,
+        description.flags,
+        *description.fd_type(),
+    );
     drop(description);
 
-    let new_description = match scheme.kdup(number, user_buf, caller_ctx, token)? {
-        OpenResult::SchemeLocal(number, internal_flags) => Arc::new(RwLock::new(FileDescription {
-            offset: 0,
-            internal_flags,
-            scheme_ref: scheme.downgrade(),
-            number,
-            flags,
-        })),
-        OpenResult::External(desc) => desc,
-    };
+    match scheme.kdup(number, user_buf, caller_ctx, token)? {
+        OpenResult::SchemeLocal(number, internal_flags, cap_rights, fd_type) => {
+            let cap_rights = if parent_fd_type == fd_type {
+                cap_rights.restrict(file.cap_rights)
+            } else {
+                cap_rights
+            };
 
-    Ok(FileDescriptor {
-        description: new_description,
-    })
+            Ok(FileDescriptor {
+                description: Arc::new(RwLock::new(FileDescription::new(
+                    0,
+                    scheme.downgrade(),
+                    number,
+                    flags,
+                    internal_flags,
+                    fd_type,
+                ))),
+                cap_rights,
+                max_upward_depth: None,
+            })
+        }
+        OpenResult::External(file) => Ok(file),
+    }
 }
 
 /// Duplicate file descriptor to specified index
@@ -245,6 +282,15 @@ fn call_normal(
     let mut nums = arrayvec::ArrayVec::<_, 2>::new();
 
     let consume = flags.contains(CallFlags::CONSUME);
+    let mut required_caps = CapRights::empty();
+    if !flags.contains(CallFlags::STD_FS) {
+        if flags.contains(CallFlags::WRITE) {
+            required_caps |= CapRights::CAP_WRITE;
+        }
+        if flags.contains(CallFlags::READ) {
+            required_caps |= CapRights::CAP_READ;
+        }
+    }
     let mut fds = fds.iter();
 
     let fd = FileHandle::from(fds.next().copied().unwrap());
@@ -256,9 +302,17 @@ fn call_normal(
         }
         .ok_or(Error::new(EBADF))?;
 
+        file.cap_rights.require(required_caps)?;
+
         let desc = file.description.read(token.token());
         let scheme = desc.scheme_ref.upgrade()?;
-        nums.push(desc.number);
+        nums.push(FdArg {
+            fd: desc.number,
+            cap_ctx: FdCapCtx {
+                rights: file.cap_rights,
+                max_upward_depth: file.max_upward_depth,
+            },
+        });
         drop(desc);
         Ok((file, scheme))
     })?;
@@ -273,11 +327,18 @@ fn call_normal(
             }
             .ok_or(Error::new(EBADF))?;
 
+            file.cap_rights.require(required_caps)?;
             let desc = file.description.read(token.token());
             if !desc.scheme_ref.same_ref_as(&scheme) {
                 return Err(Error::new(EXDEV));
             }
-            nums.push(desc.number);
+            nums.push(FdArg {
+                fd: desc.number,
+                cap_ctx: FdCapCtx {
+                    rights: file.cap_rights,
+                    max_upward_depth: file.max_upward_depth,
+                },
+            });
             Ok(())
         })?;
     }
@@ -314,25 +375,36 @@ fn call_fdwrite(
     let len = fds.len();
 
     // TODO: Ensure deadlocks can't happen
-    let (scheme, number, descs_to_send) = {
-        let (scheme, number) = with_current_ctx(token, |context, token| {
+    let (scheme, fd, fds_to_send) = {
+        let (scheme, fd_arg) = with_current_ctx(token, |context, token| {
             let file_descriptor = context.get_file(fd, token).ok_or(Error::new(EBADF))?;
+            file_descriptor
+                .cap_rights
+                .require(CapRights::CAP_FD_WRITE)?;
             let desc = file_descriptor.description.read(token.token());
-            Ok((desc.scheme_ref.upgrade()?, desc.number))
+            Ok((
+                desc.scheme_ref.upgrade()?,
+                FdArg {
+                    fd: desc.number,
+                    cap_ctx: FdCapCtx {
+                        rights: file_descriptor.cap_rights,
+                        max_upward_depth: file_descriptor.max_upward_depth,
+                    },
+                },
+            ))
         })?;
 
         with_current_ctx(token, |context, token| {
             Ok((
                 scheme,
-                number,
+                fd_arg,
                 if flags.contains(CallFlags::FD_CLONE) {
                     context.bulk_get_files(&fds, token)
                 } else {
                     context.bulk_remove_files(&fds, token)
                 }?
                 .into_iter()
-                .map(|f| f.description)
-                .collect(),
+                .collect::<Vec<FileDescriptor>>(),
             ))
         })?
     };
@@ -341,8 +413,8 @@ fn call_fdwrite(
     //  either in the current file table or in other file tables, regardless of whether EXCLUSIVE is
     //  requested.
     let flags_to_scheme = if flags.contains(CallFlags::FD_EXCLUSIVE) {
-        for desc in &descs_to_send {
-            if Arc::strong_count(desc) > 1 {
+        for fd in fds_to_send.iter() {
+            if Arc::strong_count(&fd.description) > 1 {
                 return Err(Error::new(EBUSY));
             }
         }
@@ -352,7 +424,7 @@ fn call_fdwrite(
         CallFlags::empty()
     };
 
-    scheme.kfdwrite(number, descs_to_send, flags_to_scheme, metadata, token)?;
+    scheme.kfdwrite(fd, fds_to_send, flags_to_scheme, metadata, token)?;
 
     Ok(len)
 }
@@ -364,13 +436,23 @@ fn call_fdread(
     metadata: &[u64],
     token: &mut CleanLockToken,
 ) -> Result<usize> {
-    let (scheme, number) = with_current_ctx(token, |context, token| {
+    let (scheme, fd) = with_current_ctx(token, |context, token| {
         let file_descriptor = context.get_file(fd, token).ok_or(Error::new(EBADF))?;
+        file_descriptor.cap_rights.require(CapRights::CAP_FD_READ)?;
         let desc = file_descriptor.description.read(token.token());
-        Ok((desc.scheme_ref.upgrade()?, desc.number))
+        Ok((
+            desc.scheme_ref.upgrade()?,
+            FdArg {
+                fd: desc.number,
+                cap_ctx: FdCapCtx {
+                    rights: file_descriptor.cap_rights,
+                    max_upward_depth: file_descriptor.max_upward_depth,
+                },
+            },
+        ))
     })?;
 
-    scheme.kfdread(number, payload, flags, metadata, token)
+    scheme.kfdread(fd, payload, flags, metadata, token)
 }
 
 /// File descriptor controls
@@ -385,7 +467,11 @@ pub fn fcntl(fd: FileHandle, cmd: usize, arg: usize, token: &mut CleanLockToken)
     };
 
     // Communicate fcntl with scheme
-    if cmd != F_GET_SCHEMEID {
+    if !matches!(cmd, F_GET_SCHEMEID | F_GETCAP | F_SETCAP) {
+        file.cap_rights.require(CapRights::CAP_FCNTL)?;
+    }
+
+    if !matches!(cmd, F_GET_SCHEMEID | F_GETCAP | F_SETCAP) {
         scheme.fcntl(number, cmd, arg, token)?;
     }
 
@@ -408,6 +494,58 @@ pub fn fcntl(fd: FileHandle, cmd: usize, arg: usize, token: &mut CleanLockToken)
                     .upgrade()?
                     .scheme_id()
                     .get()),
+                F_GETCAP => {
+                    let cap = TypedCapRights {
+                        fd_type: *file.description.read(token.token()).fd_type(),
+                        rights: file.cap_rights,
+                    };
+                    let mut bytes = [0u8; size_of::<TypedCapRights>()];
+
+                    let fd_type_bytes = (cap.fd_type.0).to_ne_bytes();
+                    let rights_bytes = cap.rights.bits().to_ne_bytes();
+
+                    let fd_type_offset = offset_of!(TypedCapRights, fd_type);
+                    let rights_offset = offset_of!(TypedCapRights, rights);
+
+                    bytes[fd_type_offset..fd_type_offset + fd_type_bytes.len()]
+                        .copy_from_slice(&fd_type_bytes);
+
+                    bytes[rights_offset..rights_offset + rights_bytes.len()]
+                        .copy_from_slice(&rights_bytes);
+
+                    UserSlice::wo(arg, bytes.len())?.copy_exactly(&bytes)?;
+
+                    Ok(0)
+                }
+                F_SETCAP => {
+                    let requested = unsafe {
+                        UserSlice::ro(arg, size_of::<TypedCapRights>())?
+                            .read_exact::<TypedCapRights>()?
+                    };
+                    if &requested.fd_type != file.description.read(token.token()).fd_type() {
+                        return Err(Error::new(EINVAL));
+                    }
+                    if !requested.rights.is_subset_of(file.cap_rights) {
+                        return Err(Error::new(EPERM));
+                    }
+                    file.cap_rights = requested.rights;
+                    Ok(0)
+                }
+                F_SET_MAX_UPWARD_DEPTH => {
+                    match file.max_upward_depth {
+                        Some(current) => {
+                            if arg > current {
+                                return Err(Error::new(EPERM));
+                            }
+                            file.max_upward_depth = Some(arg);
+                        }
+                        None => {
+                            file.max_upward_depth = Some(arg);
+                        }
+                    }
+                    Ok(arg)
+                }
+                F_GET_MAX_UPWARD_DEPTH => Ok(file.max_upward_depth.unwrap_or(usize::MAX)),
                 _ => Err(Error::new(EINVAL)),
             },
             None => Err(Error::new(EBADF)),
@@ -535,6 +673,7 @@ pub fn mremap(
 pub fn lseek(fd: FileHandle, pos: i64, whence: usize, token: &mut CleanLockToken) -> Result<usize> {
     let (fsize, desc) = file_op_generic_ext(
         fd,
+        CapRights::CAP_SEEK,
         token,
         |desc_arc, desc| (desc_arc.clone(), desc.number),
         |scheme, (desc_arc, desc_num), token| {
@@ -565,6 +704,7 @@ pub fn lseek(fd: FileHandle, pos: i64, whence: usize, token: &mut CleanLockToken
 pub fn sys_read(fd: FileHandle, buf: UserSliceWo, token: &mut CleanLockToken) -> Result<usize> {
     let (bytes_read, desc_arc, positioned) = file_op_generic_ext(
         fd,
+        CapRights::CAP_READ,
         token,
         |desc_arc, desc| {
             (
@@ -593,6 +733,7 @@ pub fn sys_read(fd: FileHandle, buf: UserSliceWo, token: &mut CleanLockToken) ->
 pub fn sys_write(fd: FileHandle, buf: UserSliceRo, token: &mut CleanLockToken) -> Result<usize> {
     let (bytes_written, desc_arc, positioned) = file_op_generic_ext(
         fd,
+        CapRights::CAP_WRITE,
         token,
         |desc_arc, desc| {
             (

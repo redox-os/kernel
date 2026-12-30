@@ -1,4 +1,7 @@
-use syscall::data::GlobalSchemes;
+use syscall::{
+    data::{FdType, GlobalSchemes},
+    CapRights,
+};
 
 use crate::{
     devices::graphical_debug,
@@ -61,13 +64,14 @@ impl KernelScheme for DebugScheme {
     }
     fn kopenat(
         &self,
-        id: usize,
+        id: FdArg,
         user_buf: StrOrBytes,
         _flags: usize,
         _fcntl_flags: u32,
         ctx: CallerCtx,
         token: &mut CleanLockToken,
     ) -> Result<OpenResult> {
+        let id = id.fd;
         if HANDLES.read(token.token()).get(id)?.num != SpecialFds::SchemeRoot as usize {
             return Err(Error::new(EACCES));
         }
@@ -101,7 +105,12 @@ impl KernelScheme for DebugScheme {
 
         let id = HANDLES.write(token.token()).insert(Handle { num });
 
-        Ok(OpenResult::SchemeLocal(id, InternalFlags::empty()))
+        Ok(OpenResult::SchemeLocal(
+            id,
+            InternalFlags::empty(),
+            CapRights::ALL,
+            FdType::default(),
+        ))
     }
 
     fn fevent(
@@ -238,13 +247,14 @@ impl KernelScheme for DebugScheme {
     #[cfg(feature = "profiling")]
     fn kcall(
         &self,
-        fds: &[usize],
+        fds: &[FdArg],
         payload: UserSliceRw,
         _flags: CallFlags,
         metadata: &[u64],
         token: &mut CleanLockToken,
     ) -> Result<usize> {
         let &[fd] = <&[usize; 1]>::try_from(fds).map_err(|_| Error::new(EBADF))?;
+        let fd = fd.fd;
         // must be profiling pipe!
         if HANDLES.read(token.token()).get(fd)?.num > u32::MAX as usize {
             return Err(Error::new(EBADF));

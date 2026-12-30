@@ -1,10 +1,14 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::{fmt, mem::size_of, num::NonZeroU128, str};
-use syscall::{data::GlobalSchemes, TimeSpecPair, O_NONBLOCK};
+use syscall::{
+    data::{FdType, GlobalSchemes},
+    CapRights, TimeSpecPair, O_NONBLOCK,
+};
 
 use crate::{
     context::{file::InternalFlags, timeout},
     event,
+    scheme::FdArg,
     sync::{CleanLockToken, Mutex, RwLock, WaitCondition, L1},
     syscall::{
         data::TimeSpec,
@@ -97,13 +101,14 @@ impl KernelScheme for TimeScheme {
 
     fn kopenat(
         &self,
-        id: usize,
+        id: FdArg,
         user_buf: StrOrBytes,
         _flags: usize,
         _fcntl_flags: u32,
         _ctx: CallerCtx,
         token: &mut CleanLockToken,
     ) -> Result<OpenResult> {
+        let id = id.fd;
         if !matches!(HANDLES.read(token.token()).get(id)?, Handle::SchemeRoot) {
             return Err(Error::new(EACCES));
         }
@@ -134,7 +139,12 @@ impl KernelScheme for TimeScheme {
         };
 
         let id = HANDLES.write(token.token()).insert(handle);
-        Ok(OpenResult::SchemeLocal(id, InternalFlags::empty()))
+        Ok(OpenResult::SchemeLocal(
+            id,
+            InternalFlags::empty(),
+            CapRights::ALL,
+            FdType::default(),
+        ))
     }
 
     fn fcntl(
@@ -185,7 +195,7 @@ impl KernelScheme for TimeScheme {
 
     fn kcall(
         &self,
-        fds: &[usize],
+        fds: &[FdArg],
         payload: UserSliceRw,
         _flags: syscall::CallFlags,
         metadata: &[u64],
@@ -194,6 +204,7 @@ impl KernelScheme for TimeScheme {
         let &[id] = fds else {
             return Err(Error::new(EINVAL));
         };
+        let id = id.fd;
         let handle = HANDLES.read(token.token()).get(id)?.clone();
         let Handle::TimerFd(tfd) = handle else {
             return Err(Error::new(EINVAL));

@@ -4,8 +4,9 @@
 // those to say shell-accessible fs-like APIs.
 
 use ::syscall::{
+    data::FdType,
     dirent::{DirEntry, DirentBuf, DirentKind},
-    EINVAL, EIO, EISDIR, ENOTDIR, EPERM,
+    CapRights, EINVAL, EIO, EISDIR, ENOTDIR, EPERM,
 };
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::str;
@@ -119,7 +120,7 @@ impl KernelScheme for SysScheme {
     }
     fn kopenat(
         &self,
-        _id: usize,
+        _id: crate::scheme::FdArg,
         user_buf: StrOrBytes,
         _flags: usize,
         _fcntl_flags: u32,
@@ -134,7 +135,12 @@ impl KernelScheme for SysScheme {
         if path.is_empty() {
             let id = HANDLES.write(token.token()).insert(Handle::TopLevel);
 
-            Ok(OpenResult::SchemeLocal(id, InternalFlags::POSITIONED))
+            Ok(OpenResult::SchemeLocal(
+                id,
+                InternalFlags::POSITIONED,
+                CapRights::ALL,
+                FdType::default(),
+            ))
         } else {
             //Have to iterate to get the path without allocation
             let entry = FILES
@@ -152,7 +158,12 @@ impl KernelScheme for SysScheme {
                 kind: entry.1,
                 data: Arc::new(RwLock::new(None)),
             });
-            Ok(OpenResult::SchemeLocal(id, InternalFlags::POSITIONED))
+            Ok(OpenResult::SchemeLocal(
+                id,
+                InternalFlags::POSITIONED,
+                CapRights::ALL,
+                FdType::default(),
+            ))
         }
     }
 
