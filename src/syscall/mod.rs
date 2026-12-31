@@ -102,7 +102,7 @@ pub fn syscall(
                 },
             ),
             SYS_WRITE => sys_write(fd, UserSlice::ro(c, d)?, token),
-            SYS_FMAP => {
+            SYS_MMAP => {
                 let addrspace = AddrSpace::current()?;
                 let map = unsafe { UserSlice::ro(c, d)?.read_exact::<Map>()? };
                 if b == !0 {
@@ -163,7 +163,7 @@ pub fn syscall(
                     .fevent(number, EventFlags::from_bits_truncate(c), token)?
                     .bits())
             }),
-            SYS_FUNMAP => funmap(b, c, token),
+            SYS_MUNMAP => funmap(b, c, token),
 
             // TODO: This can't be removed yet, since the pre-libredox softbuffer crate is a blocker.
             SYS_FSYNC => {
@@ -209,7 +209,7 @@ pub fn syscall(
                     )
                 }
             }
-            SYS_OPENAT_INTO2 => openat_into(
+            SYS_OPENAT_INTO => openat_into(
                 fd,
                 UserSlice::ro(c, d & 0xffff)?,
                 e,

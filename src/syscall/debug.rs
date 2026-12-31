@@ -44,7 +44,7 @@ unsafe fn read_struct<T>(ptr: usize) -> Result<T> {
 //TODO: calling format_call with arguments from another process space will not work
 pub fn format_call(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, g: usize) -> String {
     match a {
-        SYS_OPENAT_INTO2 => format!(
+        SYS_OPENAT_INTO => format!(
             "openat_into({} {:?}, {:#0x}, {}, out: {})",
             b,
             debug_path(c, d & 0xffff)
@@ -104,12 +104,12 @@ pub fn format_call(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, g
             c,
             d
         ),
-        SYS_FMAP => format!(
+        SYS_MMAP => format!(
             "fmap({}, {:?})",
             b,
             UserSlice::ro(c, d).and_then(|buf| unsafe { buf.read_exact::<Map>() }),
         ),
-        SYS_FUNMAP => format!("funmap({:#X}, {:#X})", b, c,),
+        SYS_MUNMAP => format!("funmap({:#X}, {:#X})", b, c,),
         SYS_FPATH => format!("fpath({}, {:#X}, {})", b, c, d),
         SYS_FSYNC => format!("fsync({})", b),
         SYS_CALL => {

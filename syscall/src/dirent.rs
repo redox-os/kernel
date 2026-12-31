@@ -16,7 +16,7 @@ pub struct DirentHeader {
     /// A filesystem-specific opaque value used to uniquely identify directory entries. This value,
     /// in the last returned entry from a SYS_GETDENTS invocation, shall be passed to the next
     /// call.
-    pub next_opaque_id: u64,
+    pub next_opaque_id: i64,
     // This struct intentionally does not include a "next" offset field, unlike Linux, to easily
     // guarantee the iterator will be reasonably deterministic, even if the scheme is adversarial.
     pub record_len: u16,
@@ -161,7 +161,7 @@ impl<'a> Buffer<'a> for &'a mut [u8] {
 
 pub struct DirEntry<'name> {
     pub inode: u64,
-    pub next_opaque_id: u64,
+    pub next_opaque_id: i64,
     pub name: &'name str,
     pub kind: DirentKind,
 }

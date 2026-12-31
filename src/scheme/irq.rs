@@ -406,7 +406,7 @@ impl crate::scheme::KernelScheme for IrqScheme {
                         kind: DirentKind::Directory,
                         name: &intermediate,
                         inode: 0,
-                        next_opaque_id: u64::from(*cpu_id + 1),
+                        next_opaque_id: i64::from(*cpu_id + 1),
                     })?;
                 }
             }
@@ -422,7 +422,7 @@ impl crate::scheme::KernelScheme for IrqScheme {
                         inode: 0,
                         kind: DirentKind::CharDev,
                         name: &intermediate,
-                        next_opaque_id: u64::from(vector) + 1,
+                        next_opaque_id: i64::from(vector) + 1,
                     })?;
                 }
             }
@@ -518,18 +518,18 @@ impl crate::scheme::KernelScheme for IrqScheme {
                 irq: handle_irq, ..
             } => Stat {
                 st_mode: MODE_CHR | 0o600,
-                st_size: size_of::<usize>() as u64,
+                st_size: size_of::<i64>() as i64,
                 st_blocks: 1,
-                st_blksize: size_of::<usize>() as u32,
+                st_blksize: size_of::<i32>() as i32,
                 st_ino: handle_irq.into(),
                 st_nlink: 1,
                 ..Default::default()
             },
             Handle::Bsp => Stat {
                 st_mode: MODE_CHR | 0o400,
-                st_size: size_of::<usize>() as u64,
+                st_size: size_of::<i64>() as i64,
                 st_blocks: 1,
-                st_blksize: size_of::<usize>() as u32,
+                st_blksize: size_of::<i32>() as i32,
                 st_ino: INO_BSP,
                 st_nlink: 1,
                 ..Default::default()
@@ -543,7 +543,7 @@ impl crate::scheme::KernelScheme for IrqScheme {
             },
             Handle::Phandle(phandle, ref buf) => Stat {
                 st_mode: MODE_DIR | 0o700,
-                st_size: buf.len() as u64,
+                st_size: buf.len() as i64,
                 st_ino: INO_PHANDLE | (u64::from(phandle) << 32),
                 st_nlink: 2,
                 ..Default::default()

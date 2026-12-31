@@ -10,10 +10,10 @@ pub const SYS_ARG_PATH: usize = 0x0300_0000;
 pub const SYS_RET: usize = 0x00F0_0000;
 pub const SYS_RET_FILE: usize = 0x0010_0000;
 
-#[deprecated = "removed"]
-pub const SYS_OPENAT_INTO: usize = SYS_CLASS_PATH | SYS_RET_FILE | 987; // TODO: remove
+pub const SYS_OPENAT_INTO: usize = SYS_CLASS_PATH | SYS_RET_FILE | 986;
 
-pub const SYS_OPENAT_INTO2: usize = SYS_CLASS_PATH | SYS_RET_FILE | 986;
+#[deprecated = "renamed to SYS_OPENAT_INTO"]
+pub const SYS_OPENAT_INTO2: usize = SYS_OPENAT_INTO;
 
 pub const SYS_CLOSE: usize = SYS_CLASS_FILE | 6;
 pub const SYS_DUP_INTO: usize = SYS_CLASS_FILE | SYS_RET_FILE | 988;
@@ -30,10 +30,13 @@ pub const SYS_FEVENT: usize = SYS_CLASS_FILE | 927;
 // TODO: new number for SYS_CALL where flags are sent as 6th argument (using syscall6)
 pub const SYS_CALL: usize = SYS_CLASS_FILE | SYS_ARG_SLICE | SYS_ARG_MSLICE | 0xCA11;
 
-// TODO: Rename FMAP/FUNMAP to MMAP/MUNMAP
-pub const SYS_FMAP: usize = SYS_CLASS_FILE | SYS_ARG_SLICE | 900;
-// TODO: SYS_FUNMAP should be SYS_CLASS_FILE
-pub const SYS_FUNMAP: usize = SYS_CLASS_FILE | 92;
+#[deprecated = "renamed to SYS_MMAP"]
+pub const SYS_FMAP: usize = SYS_MMAP;
+#[deprecated = "renamed to SYS_MUNMAP"]
+pub const SYS_FUNMAP: usize = SYS_MUNMAP;
+
+pub const SYS_MMAP: usize = SYS_CLASS_FILE | SYS_ARG_SLICE | 900;
+pub const SYS_MUNMAP: usize = SYS_CLASS_FILE | 92;
 pub const SYS_MREMAP: usize = 155;
 
 pub const SYS_FPATH: usize = SYS_CLASS_FILE | SYS_ARG_MSLICE | 928;

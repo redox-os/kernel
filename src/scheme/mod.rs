@@ -701,7 +701,7 @@ pub trait KernelScheme: Send + Sync + 'static {
         Ok(())
     }
 
-    fn fsize(&self, id: usize, token: &mut CleanLockToken) -> Result<u64> {
+    fn fsize(&self, id: usize, token: &mut CleanLockToken) -> Result<i64> {
         Err(Error::new(ESPIPE))
     }
     fn fchown(

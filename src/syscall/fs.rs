@@ -554,7 +554,7 @@ pub fn lseek(fd: FileHandle, pos: i64, whence: usize, token: &mut CleanLockToken
             .checked_add_unsigned(guard.offset)
             .ok_or(Error::new(EOVERFLOW))?,
         SEEK_END => pos
-            .checked_add_unsigned(fsize.expect("fsize not None as whence is SEEK_END"))
+            .checked_add(fsize.expect("fsize not None as whence is SEEK_END"))
             .ok_or(Error::new(EOVERFLOW))?,
         _ => return Err(Error::new(EINVAL)),
     };

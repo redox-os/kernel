@@ -112,7 +112,7 @@ pub fn openat_into(
     let path = path.as_ref();
     unsafe {
         syscall5(
-            SYS_OPENAT_INTO2,
+            SYS_OPENAT_INTO,
             fd,
             path.as_ptr() as usize,
             path.len() | (fcntl_flags & O_FCNTL_MASK),

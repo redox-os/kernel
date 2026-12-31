@@ -336,14 +336,15 @@ impl KernelScheme for MemoryScheme {
         buf.copy_common_bytes_from_slice("/scheme/memory/".as_bytes())
     }
     fn kfstatvfs(&self, _file: usize, dst: UserSliceWo, _token: &mut CleanLockToken) -> Result<()> {
-        let used = used_frames() as u64;
-        let free = free_frames() as u64;
+        let used = used_frames();
+        let free = free_frames();
 
         let stat = StatVfs {
             f_bsize: PAGE_SIZE.try_into().map_err(|_| Error::new(EOVERFLOW))?,
             f_blocks: used + free,
             f_bfree: free,
             f_bavail: free,
+            ..Default::default()
         };
         dst.copy_exactly(&stat)?;
 
