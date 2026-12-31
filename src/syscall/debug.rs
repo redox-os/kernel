@@ -104,12 +104,6 @@ pub fn format_call(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, g
             c,
             d
         ),
-        SYS_MMAP => format!(
-            "fmap({}, {:?})",
-            b,
-            UserSlice::ro(c, d).and_then(|buf| unsafe { buf.read_exact::<Map>() }),
-        ),
-        SYS_MUNMAP => format!("funmap({:#X}, {:#X})", b, c,),
         SYS_FPATH => format!("fpath({}, {:#X}, {})", b, c, d),
         SYS_FSYNC => format!("fsync({})", b),
         SYS_CALL => {
@@ -164,8 +158,13 @@ pub fn format_call(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, g
             e,
             f
         ),
+        SYS_MMAP => {
+            let map = UserSlice::ro(c, d).and_then(|buf| unsafe { buf.read_exact::<Map>() });
+            format!("mmap({}, {:?})", b, map)
+        }
         SYS_MPROTECT => format!("mprotect({:#X}, {}, {:?})", b, c, MapFlags::from_bits(d)),
         SYS_MREMAP => format!("mremap({:#X}, {:#X}, {:#X}, {:#X}, {:#X})", b, c, d, e, f),
+        SYS_MUNMAP => format!("munmap({:#X}, {:#X})", b, c,),
         SYS_NANOSLEEP => format!(
             "nanosleep({:?}, ({}, {}))",
             unsafe { read_struct::<TimeSpec>(b) },
