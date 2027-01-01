@@ -693,7 +693,7 @@ impl KernelScheme for ProcScheme {
         Ok(())
     }
 
-    fn fsize(&self, id: usize, token: &mut CleanLockToken) -> Result<u64> {
+    fn fsize(&self, id: usize, token: &mut CleanLockToken) -> Result<i64> {
         let handles = HANDLES.read(token.token());
         let handle = handles.get(&id).ok_or(Error::new(EBADF))?;
 
@@ -945,10 +945,10 @@ fn verify_scheme(scheme: KernelSchemes) -> Result<()> {
     Ok(())
 }
 impl Handle {
-    fn fsize(&self) -> Result<u64> {
+    fn fsize(&self) -> Result<i64> {
         match self.kind {
             ContextHandle::Filetable { ref data, .. }
-            | ContextHandle::NewFiletable { ref data, .. } => Ok(data.len() as u64),
+            | ContextHandle::NewFiletable { ref data, .. } => Ok(data.len() as i64),
             _ => Ok(0),
         }
     }

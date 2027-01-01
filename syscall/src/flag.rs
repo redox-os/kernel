@@ -171,17 +171,17 @@ bitflags! {
     }
 }
 
-pub const MODE_TYPE: u16 = 0xF000;
-pub const MODE_DIR: u16 = 0x4000;
-pub const MODE_FILE: u16 = 0x8000;
-pub const MODE_SYMLINK: u16 = 0xA000;
-pub const MODE_FIFO: u16 = 0x1000;
-pub const MODE_CHR: u16 = 0x2000;
-pub const MODE_SOCK: u16 = 0xC000;
+pub const MODE_TYPE: i32 = 0xF000;
+pub const MODE_DIR: i32 = 0x4000;
+pub const MODE_FILE: i32 = 0x8000;
+pub const MODE_SYMLINK: i32 = 0xA000;
+pub const MODE_FIFO: i32 = 0x1000;
+pub const MODE_CHR: i32 = 0x2000;
+pub const MODE_SOCK: i32 = 0xC000;
 
-pub const MODE_PERM: u16 = 0x0FFF;
-pub const MODE_SETUID: u16 = 0o4000;
-pub const MODE_SETGID: u16 = 0o2000;
+pub const MODE_PERM: i32 = 0x0FFF;
+pub const MODE_SETUID: i32 = 0o4000;
+pub const MODE_SETGID: i32 = 0o2000;
 
 pub const O_RDONLY: usize = 0x0001_0000;
 pub const O_WRONLY: usize = 0x0002_0000;

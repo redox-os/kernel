@@ -86,7 +86,7 @@ impl KernelScheme for DtbScheme {
         Err(Error::new(ENOENT))
     }
 
-    fn fsize(&self, id: usize, token: &mut CleanLockToken) -> Result<u64> {
+    fn fsize(&self, id: usize, token: &mut CleanLockToken) -> Result<i64> {
         let mut handles = HANDLES.write(token.token());
         let handle = handles.get_mut(id)?;
 
@@ -99,7 +99,7 @@ impl KernelScheme for DtbScheme {
             HandleKind::SchemeRoot => return Err(Error::new(EBADF)),
         };
 
-        Ok(file_len as u64)
+        Ok(file_len as i64)
     }
 
     fn close(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {
@@ -151,7 +151,7 @@ impl KernelScheme for DtbScheme {
                     st_mode: MODE_FILE,
                     st_uid: 0,
                     st_gid: 0,
-                    st_size: data.len().try_into().unwrap_or(u64::MAX),
+                    st_size: data.len().try_into().unwrap_or(i64::MAX),
                     ..Default::default()
                 }
             }

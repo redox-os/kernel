@@ -156,7 +156,7 @@ impl KernelScheme for SysScheme {
         }
     }
 
-    fn fsize(&self, id: usize, token: &mut CleanLockToken) -> Result<u64> {
+    fn fsize(&self, id: usize, token: &mut CleanLockToken) -> Result<i64> {
         let (kind, data_lock) = {
             match HANDLES.read(token.token()).get(id)? {
                 Handle::TopLevel => return Ok(0),
@@ -178,7 +178,7 @@ impl KernelScheme for SysScheme {
         let data_guard = data_lock.read(token.token());
         let data = data_guard.as_ref().ok_or(Error::new(EIO))?;
 
-        Ok(data.len() as u64)
+        Ok(data.len() as i64)
     }
 
     fn close(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {
@@ -279,7 +279,7 @@ impl KernelScheme for SysScheme {
         for (this_idx, (name, _)) in FILES.iter().enumerate().skip(first_index) {
             buf.entry(DirEntry {
                 inode: this_idx as u64,
-                next_opaque_id: this_idx as u64 + 1,
+                next_opaque_id: this_idx as i64 + 1,
                 kind: DirentKind::Regular,
                 name,
             })?;
@@ -308,7 +308,7 @@ impl KernelScheme for SysScheme {
             let data_guard = data_lock.read(token.token());
             let data = data_guard.as_ref().ok_or(Error::new(EIO))?;
             let size = match kind {
-                Kind::Rd(_) => data.len() as u64,
+                Kind::Rd(_) => data.len() as i64,
                 Kind::Wr(_) => 0,
             };
             Stat {

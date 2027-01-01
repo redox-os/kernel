@@ -32,36 +32,6 @@ impl DerefMut for Event {
 
 #[derive(Copy, Clone, Debug, Default)]
 #[repr(C)]
-pub struct ITimerSpec {
-    pub it_interval: TimeSpec,
-    pub it_value: TimeSpec,
-}
-
-impl Deref for ITimerSpec {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        unsafe {
-            slice::from_raw_parts(
-                self as *const ITimerSpec as *const u8,
-                mem::size_of::<ITimerSpec>(),
-            )
-        }
-    }
-}
-
-impl DerefMut for ITimerSpec {
-    fn deref_mut(&mut self) -> &mut [u8] {
-        unsafe {
-            slice::from_raw_parts_mut(
-                self as *mut ITimerSpec as *mut u8,
-                mem::size_of::<ITimerSpec>(),
-            )
-        }
-    }
-}
-
-#[derive(Copy, Clone, Debug, Default)]
-#[repr(C)]
 pub struct OldMap {
     pub offset: usize,
     pub size: usize,
@@ -120,19 +90,20 @@ impl DerefMut for Map {
 pub struct Stat {
     pub st_dev: u64,
     pub st_ino: u64,
-    pub st_mode: u16,
-    pub st_nlink: u32,
-    pub st_uid: u32,
-    pub st_gid: u32,
-    pub st_size: u64,
-    pub st_blksize: u32,
-    pub st_blocks: u64,
-    pub st_mtime: u64,
-    pub st_mtime_nsec: u32,
-    pub st_atime: u64,
-    pub st_atime_nsec: u32,
-    pub st_ctime: u64,
-    pub st_ctime_nsec: u32,
+    pub st_nlink: usize,
+    pub st_mode: i32,
+    pub st_uid: i32,
+    pub st_gid: i32,
+    pub st_rdev: u64,
+    pub st_size: i64,
+    pub st_blksize: i32,
+    pub st_blocks: i64,
+    pub st_mtime: i64,
+    pub st_mtime_nsec: isize,
+    pub st_atime: i64,
+    pub st_atime_nsec: isize,
+    pub st_ctime: i64,
+    pub st_ctime_nsec: isize,
 }
 
 impl Deref for Stat {
@@ -151,10 +122,17 @@ impl DerefMut for Stat {
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct StatVfs {
-    pub f_bsize: u32,
-    pub f_blocks: u64,
-    pub f_bfree: u64,
-    pub f_bavail: u64,
+    pub f_bsize: usize,
+    pub f_frsize: usize,
+    pub f_blocks: usize,
+    pub f_bfree: usize,
+    pub f_bavail: usize,
+    pub f_files: usize,
+    pub f_ffree: usize,
+    pub f_favail: usize,
+    pub f_fsid: usize,
+    pub f_flag: usize,
+    pub f_namemax: usize,
 }
 
 impl Deref for StatVfs {
@@ -224,7 +202,7 @@ impl DerefMut for StdFsCallMeta {
 #[repr(C)]
 pub struct TimeSpec {
     pub tv_sec: i64,
-    pub tv_nsec: i32,
+    pub tv_nsec: isize,
 }
 
 const NANOS_PER_SEC: u128 = 1_000_000_000;
@@ -233,7 +211,7 @@ impl TimeSpec {
     pub fn from_nanos(nanos: u128) -> Self {
         Self {
             tv_sec: i64::try_from(nanos / NANOS_PER_SEC).unwrap_or(i64::MAX),
-            tv_nsec: (nanos % NANOS_PER_SEC) as i32, // guaranteed to never overflow
+            tv_nsec: (nanos % NANOS_PER_SEC) as isize, // guaranteed to never overflow
         }
     }
     // TODO: deprecate

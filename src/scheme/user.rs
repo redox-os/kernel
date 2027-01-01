@@ -1553,7 +1553,7 @@ impl KernelScheme for UserScheme {
         }
     }
 
-    fn fsize(&self, file: usize, token: &mut CleanLockToken) -> Result<u64> {
+    fn fsize(&self, file: usize, token: &mut CleanLockToken) -> Result<i64> {
         let ctx = { context::current().read(token.token()).caller_ctx() };
         self.inner
             .call(
@@ -1566,7 +1566,7 @@ impl KernelScheme for UserScheme {
                 DEF_ALLOW_DIRECT_SWITCH,
             )?
             .into_regular()
-            .map(|o| o as u64)
+            .map(|o| o as i64)
     }
 
     fn fchown(&self, file: usize, uid: u32, gid: u32, token: &mut CleanLockToken) -> Result<()> {
