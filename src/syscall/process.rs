@@ -204,7 +204,10 @@ pub unsafe fn usermode_bootstrap(bootstrap: &Bootstrap, token: &mut CleanLockTok
         const HEADER_SIZE: usize = size_of::<usize>();
         UserSliceWo::new(cursor, HEADER_SIZE)
             .expect("failed to create kernel schemes header user slice")
-            .copy_common_bytes_from_slice(&KERNEL_SCHEMES_COUNT.to_ne_bytes())
+            .copy_common_bytes_from_slice(
+                &KERNEL_SCHEMES_COUNT.to_ne_bytes(),
+                &mut token.downgrade(),
+            )
             .expect("failed to copy kernel schemes count");
         cursor += HEADER_SIZE;
         let info_bytes = unsafe {
@@ -218,12 +221,15 @@ pub unsafe fn usermode_bootstrap(bootstrap: &Bootstrap, token: &mut CleanLockTok
             KERNEL_SCHEMES_COUNT * size_of::<syscall::data::KernelSchemeInfo>(),
         )
         .expect("failed to create kernel schemes info user slice")
-        .copy_common_bytes_from_slice(info_bytes)
+        .copy_common_bytes_from_slice(info_bytes, &mut token.downgrade())
         .expect("failed to copy kernel schemes info");
         cursor += KERNEL_SCHEMES_COUNT * size_of::<syscall::data::KernelSchemeInfo>();
         UserSliceWo::new(cursor, size_of::<usize>())
             .expect("failed to create scheme creation cap user slice")
-            .copy_common_bytes_from_slice(&scheme_creation_cap.to_ne_bytes())
+            .copy_common_bytes_from_slice(
+                &scheme_creation_cap.to_ne_bytes(),
+                &mut token.downgrade(),
+            )
             .expect("failed to copy scheme creation cap");
 
         mprotect(
@@ -238,7 +244,7 @@ pub unsafe fn usermode_bootstrap(bootstrap: &Bootstrap, token: &mut CleanLockTok
     let bootstrap_slice = unsafe { bootstrap_mem(bootstrap) };
     UserSliceWo::new(PAGE_SIZE, bootstrap.page_count * PAGE_SIZE)
         .expect("failed to create bootstrap user slice")
-        .copy_from_slice(bootstrap_slice)
+        .copy_from_slice(bootstrap_slice, &mut token.downgrade())
         .expect("failed to copy memory to bootstrap");
 
     let bootstrap_entry = u64::from_le_bytes(bootstrap_slice[0x1a..0x22].try_into().unwrap());

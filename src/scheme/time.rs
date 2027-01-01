@@ -231,7 +231,7 @@ impl KernelScheme for TimeScheme {
                         _ => return Err(Error::new(EINVAL)),
                     };
                     let time = TimeSpec::from_nanos(arch_time);
-                    current_chunk.copy_exactly(&time)?;
+                    current_chunk.copy_exactly(&time, &mut token.downgrade())?;
 
                     bytes_read += size_of::<TimeSpec>();
                 }
@@ -262,7 +262,8 @@ impl KernelScheme for TimeScheme {
                 let mut bytes_written = 0;
 
                 for current_chunk in buf.in_exact_chunks(size_of::<TimeSpec>()) {
-                    let time = unsafe { current_chunk.read_exact::<TimeSpec>()? };
+                    let time =
+                        unsafe { current_chunk.read_exact::<TimeSpec>(&mut token.downgrade())? };
 
                     match (handle.clock, handle.kind) {
                         (_, TimeSchemeKind::Default | TimeSchemeKind::Timer) => {
@@ -297,7 +298,7 @@ impl KernelScheme for TimeScheme {
         }
         .into_bytes();
 
-        buf.copy_common_bytes_from_slice(&scheme_path)
+        buf.copy_common_bytes_from_slice(&scheme_path, &mut token.downgrade())
     }
 }
 
@@ -317,7 +318,10 @@ impl TimerFdHandle {
             // timerfd_gettime
             [] => None,
             // timerfd_settime
-            [1] => Some(unsafe { payload.read_exact::<TimeSpecPair>() }?.to_nanos_checked()?),
+            [1] => Some(
+                unsafe { payload.read_exact::<TimeSpecPair>(&mut token.downgrade()) }?
+                    .to_nanos_checked()?,
+            ),
             _ => return Err(Error::new(EINVAL)),
         };
 
@@ -354,7 +358,7 @@ impl TimerFdHandle {
             }
         }
 
-        payload.copy_common_bytes_from_slice(&old_pair)
+        payload.copy_common_bytes_from_slice(&old_pair, &mut token.downgrade())
     }
 
     fn read(&self, buf: UserSliceWo, nonblock: bool, token: &mut CleanLockToken) -> Result<usize> {
@@ -367,7 +371,8 @@ impl TimerFdHandle {
             if state.expirations > 0 {
                 let count = core::mem::replace(&mut state.expirations, 0);
                 drop(state);
-                return buf.copy_common_bytes_from_slice(&count.to_ne_bytes());
+                return buf
+                    .copy_common_bytes_from_slice(&count.to_ne_bytes(), &mut token.downgrade());
             }
             if nonblock {
                 return Err(Error::new(EAGAIN));

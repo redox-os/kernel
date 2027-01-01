@@ -3,6 +3,7 @@ use syscall::dirent::Buffer;
 use crate::{
     context::memory::PageSpan,
     memory::{Page, VirtualAddress, PAGE_SIZE},
+    sync::{CleanLockToken, LockToken, L3},
 };
 
 use crate::arch::{arch_copy_from_user, arch_copy_to_user};
@@ -93,7 +94,7 @@ impl<const READ: bool, const WRITE: bool> UserSlice<READ, WRITE> {
     }
 }
 impl<const WRITE: bool> UserSlice<true, WRITE> {
-    pub fn copy_to_slice(self, slice: &mut [u8]) -> Result<()> {
+    pub fn copy_to_slice(self, slice: &mut [u8], _token: &mut LockToken<L3>) -> Result<()> {
         debug_assert!(is_kernel_mem(slice));
 
         if self.len != slice.len() {
@@ -106,7 +107,7 @@ impl<const WRITE: bool> UserSlice<true, WRITE> {
             Err(Error::new(EFAULT))
         }
     }
-    pub unsafe fn read_exact<T>(self) -> Result<T> {
+    pub unsafe fn read_exact<T>(self, token: &mut LockToken<L3>) -> Result<T> {
         let mut t: T = unsafe { core::mem::zeroed() };
         let slice = unsafe {
             core::slice::from_raw_parts_mut((&mut t as *mut T).cast::<u8>(), size_of::<T>())
@@ -114,39 +115,46 @@ impl<const WRITE: bool> UserSlice<true, WRITE> {
 
         self.limit(size_of::<T>())
             .ok_or(Error::new(EINVAL))?
-            .copy_to_slice(slice)?;
+            .copy_to_slice(slice, token)?;
 
         Ok(t)
     }
-    pub fn copy_common_bytes_to_slice(self, slice: &mut [u8]) -> Result<usize> {
+    pub fn copy_common_bytes_to_slice(
+        self,
+        slice: &mut [u8],
+        token: &mut LockToken<L3>,
+    ) -> Result<usize> {
         let min = core::cmp::min(self.len(), slice.len());
         self.limit(min)
             .expect("min(len, x) is always <= len")
-            .copy_to_slice(&mut slice[..min])?;
+            .copy_to_slice(&mut slice[..min], token)?;
         Ok(min)
     }
     // TODO: Merge int IO functions?
-    pub fn read_usize(self) -> Result<usize> {
+    pub fn read_usize(self, token: &mut LockToken<L3>) -> Result<usize> {
         let mut ret = 0_usize.to_ne_bytes();
         self.limit(size_of::<usize>())
             .ok_or(Error::new(EINVAL))?
-            .copy_to_slice(&mut ret)?;
+            .copy_to_slice(&mut ret, token)?;
         Ok(usize::from_ne_bytes(ret))
     }
-    pub fn read_u32(self) -> Result<u32> {
+    pub fn read_u32(self, token: &mut LockToken<L3>) -> Result<u32> {
         let mut ret = 0_u32.to_ne_bytes();
         self.limit(4)
             .ok_or(Error::new(EINVAL))?
-            .copy_to_slice(&mut ret)?;
+            .copy_to_slice(&mut ret, token)?;
         Ok(u32::from_ne_bytes(ret))
     }
-    pub fn usizes(self) -> impl Iterator<Item = Result<usize>> {
+    pub fn usizes<'tok>(
+        self,
+        token: &'tok mut LockToken<L3>,
+    ) -> impl Iterator<Item = Result<usize>> + 'tok {
         self.in_exact_chunks(size_of::<usize>())
-            .map(Self::read_usize)
+            .map(|chunk| chunk.read_usize(token))
     }
 }
 impl<const READ: bool> UserSlice<READ, true> {
-    pub fn copy_from_slice(self, slice: &[u8]) -> Result<()> {
+    pub fn copy_from_slice(self, slice: &[u8], _token: &mut LockToken<L3>) -> Result<()> {
         // A zero sized slice will like have 0x1 as address
         debug_assert!(is_kernel_mem(slice) || slice.is_empty());
 
@@ -160,29 +168,33 @@ impl<const READ: bool> UserSlice<READ, true> {
             Err(Error::new(EFAULT))
         }
     }
-    pub fn copy_common_bytes_from_slice(self, slice: &[u8]) -> Result<usize> {
+    pub fn copy_common_bytes_from_slice(
+        self,
+        slice: &[u8],
+        token: &mut LockToken<L3>,
+    ) -> Result<usize> {
         let min = core::cmp::min(self.len(), slice.len());
         self.limit(min)
             .expect("min(len, x) is always <= len")
-            .copy_from_slice(&slice[..min])?;
+            .copy_from_slice(&slice[..min], token)?;
         Ok(min)
     }
-    pub fn copy_exactly(self, slice: &[u8]) -> Result<()> {
+    pub fn copy_exactly(self, slice: &[u8], token: &mut LockToken<L3>) -> Result<()> {
         self.limit(slice.len())
             .ok_or(Error::new(EINVAL))?
-            .copy_from_slice(slice)?;
+            .copy_from_slice(slice, token)?;
         Ok(())
     }
-    pub fn write_usize(self, word: usize) -> Result<()> {
+    pub fn write_usize(self, word: usize, token: &mut LockToken<L3>) -> Result<()> {
         self.limit(size_of::<usize>())
             .ok_or(Error::new(EINVAL))?
-            .copy_from_slice(&word.to_ne_bytes())?;
+            .copy_from_slice(&word.to_ne_bytes(), token)?;
         Ok(())
     }
-    pub fn write_u32(self, int: u32) -> Result<()> {
+    pub fn write_u32(self, int: u32, token: &mut LockToken<L3>) -> Result<()> {
         self.limit(size_of::<u32>())
             .ok_or(Error::new(EINVAL))?
-            .copy_from_slice(&int.to_ne_bytes())?;
+            .copy_from_slice(&int.to_ne_bytes(), token)?;
         Ok(())
     }
 }
@@ -243,7 +255,9 @@ impl Buffer<'static> for UserSliceWo {
         Some([a, b])
     }
     fn copy_from_slice_exact(self, src: &[u8]) -> Result<()> {
-        self.copy_exactly(src)
+        // TODO: token needs to be added to trait
+
+        self.copy_exactly(src, &mut unsafe { CleanLockToken::new() }.downgrade())
     }
     fn zero_out(self) -> Result<()> {
         // TODO: Implement this. Don't need to as long as the header size is constant, for now.

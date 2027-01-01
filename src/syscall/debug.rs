@@ -9,7 +9,10 @@ use super::{
     usercopy::UserSlice,
 };
 
-use crate::{sync::CleanLockToken, syscall::error::Result};
+use crate::{
+    sync::{CleanLockToken, LockToken, L3},
+    syscall::error::Result,
+};
 
 struct ByteStr<'a>(&'a [u8]);
 
@@ -25,29 +28,38 @@ impl Debug for ByteStr<'_> {
         Ok(())
     }
 }
-fn debug_path(ptr: usize, len: usize) -> Result<String> {
+fn debug_path(ptr: usize, len: usize, token: &mut LockToken<L3>) -> Result<String> {
     // TODO: PATH_MAX
-    UserSlice::ro(ptr, len).and_then(|slice| copy_path_to_buf(slice, 4096))
+    UserSlice::ro(ptr, len).and_then(|slice| copy_path_to_buf(slice, 4096, token))
 }
-fn debug_buf(ptr: usize, len: usize) -> Result<Vec<u8>> {
+fn debug_buf(ptr: usize, len: usize, token: &mut LockToken<L3>) -> Result<Vec<u8>> {
     UserSlice::ro(ptr, len).and_then(|user| {
         let mut buf = vec![0_u8; 4096];
-        let count = user.copy_common_bytes_to_slice(&mut buf)?;
+        let count = user.copy_common_bytes_to_slice(&mut buf, token)?;
         buf.truncate(count);
         Ok(buf)
     })
 }
-unsafe fn read_struct<T>(ptr: usize) -> Result<T> {
-    unsafe { UserSlice::ro(ptr, size_of::<T>()).and_then(|slice| slice.read_exact::<T>()) }
+unsafe fn read_struct<T>(ptr: usize, token: &mut LockToken<L3>) -> Result<T> {
+    unsafe { UserSlice::ro(ptr, size_of::<T>()).and_then(|slice| slice.read_exact::<T>(token)) }
 }
 
 //TODO: calling format_call with arguments from another process space will not work
-pub fn format_call(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, g: usize) -> String {
+pub fn format_call(
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    e: usize,
+    f: usize,
+    g: usize,
+    token: &mut LockToken<L3>,
+) -> String {
     match a {
         SYS_OPENAT_INTO2 => format!(
             "openat_into({} {:?}, {:#0x}, {}, out: {})",
             b,
-            debug_path(c, d & 0xffff)
+            debug_path(c, d & 0xffff, token)
                 .as_ref()
                 .map(|p| ByteStr(p.as_bytes())),
             e,
@@ -58,7 +70,7 @@ pub fn format_call(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, g
         SYS_DUP_INTO => format!(
             "dup_into({}, {:?}, out: {})",
             b,
-            debug_buf(c, d).as_ref().map(|b| ByteStr(b)),
+            debug_buf(c, d, token).as_ref().map(|b| ByteStr(b)),
             e,
         ),
         SYS_READ => format!("read({}, {:#X}, {})", b, c, d),
@@ -107,7 +119,7 @@ pub fn format_call(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, g
         SYS_FMAP => format!(
             "fmap({}, {:?})",
             b,
-            UserSlice::ro(c, d).and_then(|buf| unsafe { buf.read_exact::<Map>() }),
+            UserSlice::ro(c, d).and_then(|buf| unsafe { buf.read_exact::<Map>(token) }),
         ),
         SYS_FUNMAP => format!("funmap({:#X}, {:#X})", b, c,),
         SYS_FPATH => format!("fpath({}, {:#X}, {})", b, c, d),
@@ -115,14 +127,14 @@ pub fn format_call(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, g
         SYS_CALL => {
             let flags = CallFlags::from_bits_retain(e & !0xff);
             let metadata = UserSlice::ro(f, (e & 0xff) * 8)
-                .and_then(|buf| buf.usizes().collect::<Result<Vec<usize>>>());
+                .and_then(|buf| buf.usizes(token).collect::<Result<Vec<usize>>>());
 
             let fds = if flags.contains(CallFlags::MULTIPLE_FDS2) {
                 let align = core::mem::align_of::<usize>();
                 let size = core::mem::size_of::<usize>();
 
                 UserSlice::ro(b / align * align, (b % align) * size)
-                    .and_then(|buf| buf.usizes().collect::<Result<Vec<usize>>>())
+                    .and_then(|buf| buf.usizes(token).collect::<Result<Vec<usize>>>())
                     .map(|v| format!("{:?}", v))
                     .unwrap_or_else(|_| format!("invalid_fds({b:#x})"))
             } else {
@@ -153,12 +165,12 @@ pub fn format_call(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, g
         }
 
         SYS_CLOCK_GETTIME => format!("clock_gettime({}, {:?})", b, unsafe {
-            read_struct::<TimeSpec>(c)
+            read_struct::<TimeSpec>(c, token)
         }),
         SYS_FUTEX => format!(
             "futex({:#X} [{:?}], {}, {}, {}, {})",
             b,
-            UserSlice::ro(b, 4).and_then(|buf| buf.read_u32()),
+            UserSlice::ro(b, 4).and_then(|buf| buf.read_u32(token)),
             c,
             d,
             e,
@@ -168,7 +180,7 @@ pub fn format_call(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, g
         SYS_MREMAP => format!("mremap({:#X}, {:#X}, {:#X}, {:#X}, {:#X})", b, c, d, e, f),
         SYS_NANOSLEEP => format!(
             "nanosleep({:?}, ({}, {}))",
-            unsafe { read_struct::<TimeSpec>(b) },
+            unsafe { read_struct::<TimeSpec>(b, token) },
             c,
             d
         ),
@@ -238,7 +250,7 @@ pub fn debug_start([a, b, c, d, e, f, g]: [usize; 7], token: &mut CleanLockToken
 
         // Do format_call outside print! so possible exception handlers cannot reentrantly
         // deadlock.
-        let string = format_call(a, b, c, d, e, f, g);
+        let string = format_call(a, b, c, d, e, f, g, &mut token.downgrade());
         println!("{}", string);
 
         crate::time::monotonic(token)
@@ -283,7 +295,7 @@ pub fn debug_end(
 
     // Do format_call outside print! so possible exception handlers cannot reentrantly
     // deadlock.
-    let string = format_call(a, b, c, d, e, f, g);
+    let string = format_call(a, b, c, d, e, f, g, &mut token.downgrade());
     print!("{} = ", string);
 
     match result {

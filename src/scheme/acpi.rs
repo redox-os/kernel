@@ -159,7 +159,7 @@ impl KernelScheme for AcpiScheme {
                     return Err(Error::new(EINVAL));
                 }
                 let src = RXSDT_DATA.get().ok_or(Error::new(EBADFD))?;
-                payload.copy_common_bytes_from_slice(src)?;
+                payload.copy_common_bytes_from_slice(src, &mut token.downgrade())?;
                 Ok(src.len())
             }
             AcpiVerb::CheckShutdown => {
@@ -179,7 +179,7 @@ impl KernelScheme for AcpiScheme {
                     let register = *metadata.get(1).ok_or(Error::new(EINVAL))? as u32;
 
                     let write_data = if flags.contains(CallFlags::WRITE) {
-                        Some(payload.read_usize()? as u64)
+                        Some(payload.read_usize(&mut token.downgrade())? as u64)
                     } else {
                         None
                     };
@@ -188,7 +188,7 @@ impl KernelScheme for AcpiScheme {
                             .map_err(|MsrFault| Error::new(EIO))?;
 
                         debug!("MSR READ {register:x} => {value:x}");
-                        payload.write_usize(value as usize)?;
+                        payload.write_usize(value as usize, &mut token.downgrade())?;
                     }
                     if let Some(write_data) = write_data {
                         debug!("MSR WRITE {register:x} <= {write_data:x}");

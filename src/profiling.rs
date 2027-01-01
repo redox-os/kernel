@@ -22,6 +22,7 @@ use crate::{
     arch::interrupt::{self, InterruptStack},
     cpu_set::LogicalCpuId,
     percpu::PercpuBlock,
+    sync::CleanLockToken,
     syscall::{error::*, usercopy::UserSliceWo},
 };
 
@@ -135,7 +136,11 @@ pub fn serio_command(index: usize, data: u8) {
 }
 
 #[cfg_attr(not(feature = "profiling"), expect(dead_code))]
-pub fn drain_buffer(cpu_num: LogicalCpuId, buf: UserSliceWo) -> Result<usize> {
+pub fn drain_buffer(
+    cpu_num: LogicalCpuId,
+    buf: UserSliceWo,
+    token: &mut CleanLockToken,
+) -> Result<usize> {
     unsafe {
         let Some(src) = bufs()
             .get(cpu_num.get() as usize)
@@ -149,11 +154,11 @@ pub fn drain_buffer(cpu_num: LogicalCpuId, buf: UserSliceWo) -> Result<usize> {
             core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), size_of_val(words))
         });
 
-        let copied_1 = buf.copy_common_bytes_from_slice(byte_slices[0])?;
+        let copied_1 = buf.copy_common_bytes_from_slice(byte_slices[0], &mut token.downgrade())?;
         src.advance(copied_1 / size_of::<usize>());
 
         let copied_2 = if let Some(remaining) = buf.advance(copied_1) {
-            remaining.copy_common_bytes_from_slice(byte_slices[1])?
+            remaining.copy_common_bytes_from_slice(byte_slices[1], &mut token.downgrade())?
         } else {
             0
         };

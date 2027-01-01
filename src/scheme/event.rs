@@ -77,7 +77,7 @@ impl KernelScheme for EventScheme {
 
         if write_len > 0 {
             for chunk in input_slice.in_exact_chunks(size_of::<Event>()) {
-                let event = unsafe { chunk.read_exact::<Event>()? };
+                let event = unsafe { chunk.read_exact::<Event>(&mut token.downgrade())? };
 
                 match queue.write(&[event], token) {
                     Ok(_) => {}
@@ -105,7 +105,7 @@ impl KernelScheme for EventScheme {
                         let chunk_wo = output_remain
                             .limit(size_of::<Event>())
                             .ok_or(Error::new(EFAULT))?;
-                        unsafe { chunk_wo.copy_from_slice(&nval_event)? };
+                        unsafe { chunk_wo.copy_from_slice(&nval_event, &mut token.downgrade())? };
 
                         output_remain = output_remain
                             .advance(size_of::<Event>())
@@ -128,7 +128,8 @@ impl KernelScheme for EventScheme {
 
         if write_len > 0 {
             for chunk in input_slice.in_exact_chunks(size_of::<Event>()) {
-                if let Ok(mut event) = unsafe { chunk.read_exact::<Event>() } {
+                if let Ok(mut event) = unsafe { chunk.read_exact::<Event>(&mut token.downgrade()) }
+                {
                     event.flags = EventFlags::empty();
                     let _ = queue.write(&[event], token);
                 }
@@ -187,7 +188,7 @@ impl KernelScheme for EventScheme {
         let mut events_written = 0;
 
         for chunk in buf.in_exact_chunks(size_of::<Event>()) {
-            let event = unsafe { chunk.read_exact::<Event>()? };
+            let event = unsafe { chunk.read_exact::<Event>(&mut token.downgrade())? };
             if queue.write(&[event], token)? == 0 {
                 break;
             }
@@ -197,8 +198,8 @@ impl KernelScheme for EventScheme {
         Ok(events_written * size_of::<Event>())
     }
 
-    fn kfpath(&self, _id: usize, buf: UserSliceWo, _token: &mut CleanLockToken) -> Result<usize> {
-        buf.copy_common_bytes_from_slice(b"/scheme/event/")
+    fn kfpath(&self, _id: usize, buf: UserSliceWo, token: &mut CleanLockToken) -> Result<usize> {
+        buf.copy_common_bytes_from_slice(b"/scheme/event/", &mut token.downgrade())
     }
 
     fn fevent(

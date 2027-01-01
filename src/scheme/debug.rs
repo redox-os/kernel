@@ -155,6 +155,7 @@ impl KernelScheme for DebugScheme {
             return crate::profiling::drain_buffer(
                 crate::cpu_set::LogicalCpuId::new(handle.num as u32),
                 buf,
+                token,
             );
         }
 
@@ -179,7 +180,7 @@ impl KernelScheme for DebugScheme {
         #[cfg(feature = "profiling")]
         if handle.num == SpecialFds::CtlProfiling as usize {
             let mut dst = [0];
-            buf.copy_to_slice(&mut dst)?;
+            buf.copy_to_slice(&mut dst, &mut token.downgrade())?;
 
             let is_profiling = match dst[0] {
                 b'0' => false,
@@ -207,7 +208,7 @@ impl KernelScheme for DebugScheme {
         let mut tmp = [0_u8; 512];
 
         for chunk in buf.in_variable_chunks(tmp.len()) {
-            let byte_count = chunk.copy_common_bytes_to_slice(&mut tmp)?;
+            let byte_count = chunk.copy_common_bytes_to_slice(&mut tmp, &mut token.downgrade())?;
             let tmp_bytes = &tmp[..byte_count];
 
             // The reason why a new writer is created for each iteration, is because the page fault
@@ -231,7 +232,7 @@ impl KernelScheme for DebugScheme {
         let byte_count = core::cmp::min(buf.len(), SRC.len());
         buf.limit(byte_count)
             .expect("must succeed")
-            .copy_from_slice(&SRC[..byte_count])?;
+            .copy_from_slice(&SRC[..byte_count], &mut token.downgrade())?;
 
         Ok(byte_count)
     }
@@ -254,6 +255,6 @@ impl KernelScheme for DebugScheme {
             token,
         )
         .ok_or(Error::new(ENOENT))?;
-        payload.copy_common_bytes_from_slice(src.as_bytes())
+        payload.copy_common_bytes_from_slice(src.as_bytes(), &mut token.downgrade())
     }
 }

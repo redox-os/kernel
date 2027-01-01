@@ -12,7 +12,7 @@ use crate::{
         memory::{MemoryScheme, MemoryType},
         FileHandle, KernelScheme,
     },
-    sync::{CleanLockToken, LockToken, RwLock, L1, L4},
+    sync::{CleanLockToken, LockToken, RwLock, L1, L3, L4},
     syscall::{
         data::{GrantDesc, Map, SetSighandlerData, Stat},
         error::*,
@@ -43,12 +43,17 @@ use hashbrown::{
 };
 use syscall::{data::GlobalSchemes, CpuSet, Error, NumaMemoryPolicy};
 
-fn read_from(dst: UserSliceWo, src: &[u8], offset: u64) -> Result<usize> {
+fn read_from(
+    dst: UserSliceWo,
+    src: &[u8],
+    offset: u64,
+    token: &mut LockToken<L3>,
+) -> Result<usize> {
     let avail_src = usize::try_from(offset)
         .ok()
         .and_then(|o| src.get(o..))
         .unwrap_or(&[]);
-    dst.copy_common_bytes_from_slice(avail_src)
+    dst.copy_common_bytes_from_slice(avail_src, token)
 }
 
 fn try_stop_context<T>(
@@ -573,8 +578,9 @@ impl KernelScheme for ProcScheme {
                 Ok(result_base.start_address().data())
             }
             ContextHandle::Sighandler => {
-                let context = context.read(token.token());
-                // let (context, token) = context.token_split();
+                let mut context = context.read(token.token());
+                let (context, mut token) = context.token_split();
+
                 let sig = context.sig.as_ref().ok_or(Error::new(EBADF))?;
                 let frame = match map.offset {
                     // tctl
@@ -585,9 +591,8 @@ impl KernelScheme for ProcScheme {
                 };
                 // TODO: Allocated or AllocatedShared?
                 let addrsp = AddrSpace::current()?;
-                // TODO: Lock ordering violation
-                let mut token = unsafe { CleanLockToken::new() };
-                let page = addrsp.acquire_write(token.downgrade()).mmap_anywhere(
+
+                let page = addrsp.acquire_write(token).mmap_anywhere(
                     &addrsp,
                     NonZeroUsize::new(1).unwrap(),
                     MapFlags::PROT_READ | MapFlags::PROT_WRITE,
@@ -670,9 +675,9 @@ impl KernelScheme for ProcScheme {
         kind.kwriteoff(id, context, buf, token)
     }
 
-    fn kfpath(&self, _id: usize, buf: UserSliceWo, _token: &mut CleanLockToken) -> Result<usize> {
+    fn kfpath(&self, _id: usize, buf: UserSliceWo, token: &mut CleanLockToken) -> Result<usize> {
         //TODO: construct useful path?
-        buf.copy_common_bytes_from_slice("/scheme/kernel.proc/".as_bytes())
+        buf.copy_common_bytes_from_slice("/scheme/kernel.proc/".as_bytes(), &mut token.downgrade())
     }
 
     fn kfstat(&self, id: usize, buffer: UserSliceWo, token: &mut CleanLockToken) -> Result<()> {
@@ -688,7 +693,7 @@ impl KernelScheme for ProcScheme {
             }
         };
 
-        buffer.copy_exactly(&stat)?;
+        buffer.copy_exactly(&stat, &mut token.downgrade())?;
 
         Ok(())
     }
@@ -729,7 +734,7 @@ impl KernelScheme for ProcScheme {
         if raw_buf.len() > array.len() {
             return Err(Error::new(EINVAL));
         }
-        raw_buf.copy_to_slice(&mut array[..raw_buf.len()])?;
+        raw_buf.copy_to_slice(&mut array[..raw_buf.len()], &mut token.downgrade())?;
         let buf = &array[..raw_buf.len()];
 
         new_handle(
@@ -963,7 +968,8 @@ impl ContextHandle {
     ) -> Result<usize> {
         match self {
             Self::AddrSpace { addrspace } => {
-                let mut chunks = buf.usizes();
+                let mut lower_token = token.downgrade();
+                let mut chunks = buf.usizes(&mut lower_token);
                 let mut words_read = 0;
                 let mut next = || {
                     words_read += 1;
@@ -976,6 +982,7 @@ impl ContextHandle {
                         let offset = next()??;
                         let page_span = crate::syscall::validate_region(next()??, next()??)?;
                         let flags = MapFlags::from_bits(next()??).ok_or(Error::new(EINVAL))?;
+                        drop(chunks);
 
                         if fd == !0 {
                             if op == ADDRSPACE_OP_TRANSFER {
@@ -1016,6 +1023,7 @@ impl ContextHandle {
                     }
                     ADDRSPACE_OP_MUNMAP => {
                         let page_span = crate::syscall::validate_region(next()??, next()??)?;
+                        drop(chunks);
 
                         let unpin = false;
                         let res = addrspace.munmap(page_span, unpin, token)?;
@@ -1024,6 +1032,7 @@ impl ContextHandle {
                     ADDRSPACE_OP_MPROTECT => {
                         let page_span = crate::syscall::validate_region(next()??, next()??)?;
                         let flags = MapFlags::from_bits(next()??).ok_or(Error::new(EINVAL))?;
+                        drop(chunks);
 
                         addrspace.mprotect(page_span, flags, token)?;
                     }
@@ -1033,7 +1042,7 @@ impl ContextHandle {
             }
             ContextHandle::Regs(kind) => match kind {
                 RegsKind::Float => {
-                    let regs = unsafe { buf.read_exact::<FloatRegisters>()? };
+                    let regs = unsafe { buf.read_exact::<FloatRegisters>(&mut token.downgrade())? };
 
                     try_stop_context(context, token, |context, _| {
                         // NOTE: The kernel will never touch floats
@@ -1046,7 +1055,7 @@ impl ContextHandle {
                     })
                 }
                 RegsKind::Int => {
-                    let regs = unsafe { buf.read_exact::<IntRegisters>()? };
+                    let regs = unsafe { buf.read_exact::<IntRegisters>(&mut token.downgrade())? };
 
                     try_stop_context(context, token, |context, _| match context.regs_mut() {
                         None => {
@@ -1065,13 +1074,13 @@ impl ContextHandle {
                     })
                 }
                 RegsKind::Env => {
-                    let regs = unsafe { buf.read_exact::<EnvRegisters>()? };
+                    let regs = unsafe { buf.read_exact::<EnvRegisters>(&mut token.downgrade())? };
                     write_env_regs(context, regs, token)?;
                     Ok(size_of::<EnvRegisters>())
                 }
             },
             ContextHandle::Sighandler => {
-                let data = unsafe { buf.read_exact::<SetSighandlerData>()? };
+                let data = unsafe { buf.read_exact::<SetSighandlerData>(&mut token.downgrade())? };
 
                 if data.user_handler >= crate::USER_END_OFFSET
                     || data.excp_handler >= crate::USER_END_OFFSET
@@ -1147,7 +1156,7 @@ impl ContextHandle {
             }
 
             ContextHandle::CurrentFiletable => {
-                let filetable_fd = buf.read_usize()?;
+                let filetable_fd = buf.read_usize(&mut token.downgrade())?;
                 let (hopefully_this_scheme, number) = extract_scheme_number(filetable_fd, token)?;
                 verify_scheme(hopefully_this_scheme)?;
 
@@ -1192,11 +1201,13 @@ impl ContextHandle {
                 Ok(size_of::<usize>())
             }
             ContextHandle::CurrentAddrSpace => {
-                let mut iter = buf.usizes();
+                let mut lower_token = token.downgrade();
+                let mut iter = buf.usizes(&mut lower_token);
                 let addrspace_fd = iter.next().ok_or(Error::new(EINVAL))??;
                 let sp = iter.next().ok_or(Error::new(EINVAL))??;
                 let ip = iter.next().ok_or(Error::new(EINVAL))??;
                 let arg1 = iter.next().transpose()?;
+                drop(iter);
 
                 let (hopefully_this_scheme, number) = extract_scheme_number(addrspace_fd, token)?;
                 verify_scheme(hopefully_this_scheme)?;
@@ -1229,7 +1240,7 @@ impl ContextHandle {
                 Ok(written)
             }
             Self::MmapMinAddr(ref addrspace) => {
-                let val = buf.read_usize()?;
+                let val = buf.read_usize(&mut token.downgrade())?;
                 if val % PAGE_SIZE != 0 || val > crate::USER_END_OFFSET {
                     return Err(Error::new(EINVAL));
                 }
@@ -1238,7 +1249,7 @@ impl ContextHandle {
                 Ok(size_of::<usize>())
             }
             Self::SchedAffinity => {
-                let cpuset = unsafe { buf.read_exact::<CpuSet>()? };
+                let cpuset = unsafe { buf.read_exact::<CpuSet>(&mut token.downgrade())? };
 
                 unsafe {
                     context
@@ -1253,7 +1264,10 @@ impl ContextHandle {
                 Ok(size_of_val(&cpuset))
             }
             ContextHandle::Status { privileged } => {
-                let mut args = buf.usizes();
+                let mut l3 = token.downgrade();
+                // TODO: clean up parsing code to avoid the need for drop(args) to handle lock
+                // tokens
+                let mut args = buf.usizes(&mut l3);
 
                 let user_data = args.next().ok_or(Error::new(EINVAL))??;
 
@@ -1266,6 +1280,8 @@ impl ContextHandle {
                         Err(Error::new(EPERM))
                     }
                     ContextVerb::Stop => {
+                        drop(args);
+
                         let mut guard = context.write(token.token());
 
                         match guard.status {
@@ -1282,6 +1298,8 @@ impl ContextHandle {
                         Ok(size_of::<usize>())
                     }
                     ContextVerb::Unstop => {
+                        drop(args);
+
                         let mut guard = context.write(token.token());
 
                         if let Status::HardBlocked {
@@ -1296,6 +1314,8 @@ impl ContextHandle {
                         Ok(size_of::<usize>())
                     }
                     ContextVerb::Interrupt => {
+                        drop(args);
+
                         unblock_context(&context, &mut token.token().downgrade());
                         Ok(size_of::<usize>())
                     }
@@ -1307,6 +1327,8 @@ impl ContextHandle {
                             if let Some(post_unmap) = args.next() {
                                 let base = post_unmap?;
                                 let size = args.next().ok_or(Error::new(EINVAL))??;
+
+                                drop(args);
 
                                 if size > 0 {
                                     let addrsp = AddrSpace::current()?;
@@ -1321,10 +1343,14 @@ impl ContextHandle {
                                     )?;
                                     handle_notify_files(res, token);
                                 }
+                            } else {
+                                drop(args);
                             }
                             drop(context);
                             crate::syscall::exit_this_context(None, token);
                         } else {
+                            drop(args);
+
                             let cpu_id = {
                                 let mut ctxt = context.write(token.token());
                                 //trace!("FORCEKILL NONSELF={} {}, SELF={}", ctxt.debug_id, ctxt.pid, context::current().read().debug_id);
@@ -1342,7 +1368,7 @@ impl ContextHandle {
                 }
             }
             ContextHandle::Attr => {
-                let info = unsafe { buf.read_exact::<ProcSchemeAttrs>()? };
+                let info = unsafe { buf.read_exact::<ProcSchemeAttrs>(&mut token.downgrade())? };
 
                 let len = info
                     .debug_name
@@ -1374,7 +1400,8 @@ impl ContextHandle {
                 Ok(size_of::<ProcSchemeAttrs>())
             }
             ContextHandle::OpenViaDup { owned: _ } => {
-                let mut args = buf.usizes();
+                let mut l3 = token.downgrade();
+                let mut args = buf.usizes(&mut l3);
 
                 let user_data = args.next().ok_or(Error::new(EINVAL))??;
 
@@ -1390,6 +1417,7 @@ impl ContextHandle {
                             if let Some(post_unmap) = args.next() {
                                 let base = post_unmap?;
                                 let size = args.next().ok_or(Error::new(EINVAL))??;
+                                drop(args);
 
                                 if size > 0 {
                                     let addrsp = AddrSpace::current()?;
@@ -1404,6 +1432,8 @@ impl ContextHandle {
                                     )?;
                                     handle_notify_files(res, token);
                                 }
+                            } else {
+                                drop(args);
                             }
                             drop(context);
                             crate::syscall::exit_this_context(None, token);
@@ -1474,7 +1504,7 @@ impl ContextHandle {
                 let src_buf =
                     unsafe { slice::from_raw_parts(&output as *const _ as *const u8, size) };
 
-                buf.copy_common_bytes_from_slice(src_buf)
+                buf.copy_common_bytes_from_slice(src_buf, &mut token.downgrade())
             }
             ContextHandle::AddrSpace { addrspace } => {
                 let Ok(offset) = usize::try_from(offset) else {
@@ -1510,20 +1540,22 @@ impl ContextHandle {
                     .take(grants_read)
                     .zip(buf.in_exact_chunks(size_of::<GrantDesc>()))
                 {
-                    chunk.copy_exactly(src)?;
+                    chunk.copy_exactly(src, &mut token.downgrade())?;
                 }
 
                 Ok(grants_read * size_of::<GrantDesc>())
             }
 
-            ContextHandle::Filetable { data, .. } => read_from(buf, data, offset),
+            ContextHandle::Filetable { data, .. } => {
+                read_from(buf, data, offset, &mut token.downgrade())
+            }
             ContextHandle::MmapMinAddr(addrspace) => {
                 let mmap_min = {
                     let mut token = token.token();
                     let addr = addrspace.acquire_read(token.downgrade());
                     addr.mmap_min
                 };
-                buf.write_usize(mmap_min)?;
+                buf.write_usize(mmap_min, &mut token.downgrade())?;
                 Ok(size_of::<usize>())
             }
             ContextHandle::SchedAffinity => {
@@ -1531,7 +1563,7 @@ impl ContextHandle {
                     context.read(token.token()).sched_affinity.to_raw(),
                 );
 
-                buf.copy_exactly(mask.as_bytes())?;
+                buf.copy_exactly(mask.as_bytes(), &mut token.downgrade())?;
                 Ok(size_of_val(&mask))
             } // TODO: Replace write() with SYS_SENDFD?
             ContextHandle::Status { .. } => {
@@ -1550,8 +1582,10 @@ impl ContextHandle {
                                 buf.split_at(size_of::<usize>()).ok_or(Error::new(EINVAL))?;
                             status.copy_from_slice(
                                 &(ContextStatus::UnhandledExcp as usize).to_ne_bytes(),
+                                &mut token.downgrade(),
                             )?;
-                            let len = payload.copy_common_bytes_from_slice(&excp)?;
+                            let len = payload
+                                .copy_common_bytes_from_slice(&excp, &mut token.downgrade())?;
                             return Ok(size_of::<usize>() + len);
                         }
                         Status::Runnable => ContextStatus::Runnable,
@@ -1565,7 +1599,10 @@ impl ContextHandle {
                         _ => ContextStatus::Other,
                     }
                 };
-                buf.copy_common_bytes_from_slice(&(status as usize).to_ne_bytes())
+                buf.copy_common_bytes_from_slice(
+                    &(status as usize).to_ne_bytes(),
+                    &mut token.downgrade(),
+                )
             }
             ContextHandle::Attr => {
                 let mut debug_name = [0; 32];
@@ -1575,13 +1612,16 @@ impl ContextHandle {
                 };
                 let min = name.len().min(debug_name.len());
                 debug_name[..min].copy_from_slice(&name.as_bytes()[..min]);
-                buf.copy_common_bytes_from_slice(&ProcSchemeAttrs {
-                    pid,
-                    euid,
-                    egid,
-                    prio,
-                    debug_name,
-                })
+                buf.copy_common_bytes_from_slice(
+                    &ProcSchemeAttrs {
+                        pid,
+                        euid,
+                        egid,
+                        prio,
+                        debug_name,
+                    },
+                    &mut token.downgrade(),
+                )
             }
             ContextHandle::Sighandler => {
                 let data = match context.read(token.token()).sig {
@@ -1593,7 +1633,7 @@ impl ContextHandle {
                     },
                     None => SetSighandlerData::default(),
                 };
-                buf.copy_common_bytes_from_slice(&data)
+                buf.copy_common_bytes_from_slice(&data, &mut token.downgrade())
             }
 
             // TODO: Find a better way to switch address spaces, since they also require switching
@@ -1643,7 +1683,7 @@ impl ContextHandle {
                         let payload_chunks = payload.in_exact_chunks(size_of::<usize>());
                         let fds = payload_chunks
                             .map(|chunk| {
-                                let fd = chunk.read_usize()?;
+                                let fd = chunk.read_usize(&mut token.downgrade())?;
                                 Ok(FileHandle::from(fd))
                             })
                             .collect::<Result<Vec<_>>>()?;
@@ -1655,12 +1695,16 @@ impl ContextHandle {
                         Ok(num_fds)
                     }
                     FileTableVerb::Dup2 | FileTableVerb::Move => {
-                        let mut it = payload.usizes();
-                        let old = FileHandle(it.next().ok_or(Error::new(EINVAL)).flatten()?);
-                        let new = FileHandle(it.next().ok_or(Error::new(EINVAL)).flatten()?);
-                        if it.next().is_some() {
-                            return Err(Error::new(EINVAL));
-                        }
+                        let [old, new] = {
+                            let mut token = token.downgrade();
+                            let mut it = payload.usizes(&mut token);
+                            let old = FileHandle(it.next().ok_or(Error::new(EINVAL)).flatten()?);
+                            let new = FileHandle(it.next().ok_or(Error::new(EINVAL)).flatten()?);
+                            if it.next().is_some() {
+                                return Err(Error::new(EINVAL));
+                            }
+                            [old, new]
+                        };
 
                         if old == new {
                             return Ok(0);
@@ -1732,12 +1776,16 @@ impl ContextHandle {
                         Ok(0)
                     }
                     FileTableVerb::Swap => {
-                        let mut it = payload.usizes();
-                        let fd1 = FileHandle(it.next().ok_or(Error::new(EINVAL)).flatten()?);
-                        let fd2 = FileHandle(it.next().ok_or(Error::new(EINVAL)).flatten()?);
-                        if it.next().is_some() {
-                            return Err(Error::new(EINVAL));
-                        }
+                        let [fd1, fd2] = {
+                            let mut token = token.downgrade();
+                            let mut it = payload.usizes(&mut token);
+                            let fd1 = FileHandle(it.next().ok_or(Error::new(EINVAL)).flatten()?);
+                            let fd2 = FileHandle(it.next().ok_or(Error::new(EINVAL)).flatten()?);
+                            if it.next().is_some() {
+                                return Err(Error::new(EINVAL));
+                            }
+                            [fd1, fd2]
+                        };
 
                         if fd1 == fd2 {
                             return Ok(0);
@@ -1774,8 +1822,9 @@ impl ContextHandle {
                 }
 
                 if flags.contains(CallFlags::WRITE) {
-                    let mem_policy =
-                        NumaMemoryPolicy::try_from(unsafe { payload.read_exact::<u64>()? })?;
+                    let mem_policy = NumaMemoryPolicy::try_from(unsafe {
+                        payload.read_exact::<u64>(&mut token.downgrade())?
+                    })?;
                     let mut addrspace = addrspace.acquire_write(token.downgrade());
                     addrspace.table.utable.allocator_mut().0 = mem_policy;
                 }
@@ -1783,7 +1832,7 @@ impl ContextHandle {
                     let addrspace = addrspace.acquire_read(token.downgrade());
                     let mem_policy = (addrspace.table.utable.allocator().0 as u32).to_ne_bytes();
                     drop(addrspace);
-                    payload.copy_from_slice(&mem_policy)?;
+                    payload.copy_from_slice(&mem_policy, &mut token.downgrade())?;
                 }
                 Ok(0)
             }

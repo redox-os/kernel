@@ -1,4 +1,4 @@
-use crate::{memory::ArchIntCtx, panic, syscall::IntRegisters};
+use crate::{memory::ArchIntCtx, panic, sync::CleanLockToken, syscall::IntRegisters};
 
 #[derive(Default)]
 #[repr(C)]
@@ -132,10 +132,11 @@ impl InterruptStack {
         self.registers.dump();
     }
 
-    pub fn trace(&self) {
+    pub fn trace(&self /*, TODO: token: &mut CleanLockToken*/) {
+        let mut token = unsafe { CleanLockToken::new() };
         self.dump();
         unsafe {
-            panic::user_stack_trace(&self);
+            panic::user_stack_trace(&self, &mut token.downgrade());
             panic::stack_trace();
         }
     }

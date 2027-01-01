@@ -117,6 +117,8 @@ impl KernelScheme for DtbScheme {
         token: &mut CleanLockToken,
     ) -> Result<usize> {
         let mut handles = HANDLES.write(token.token());
+        let (handles, mut token) = handles.token_split();
+
         let handle = handles.get_mut(id)?;
 
         if handle.stat {
@@ -133,30 +135,35 @@ impl KernelScheme for DtbScheme {
             .get(src_offset..)
             .expect("expected data to be at least data.len() bytes long");
 
-        dst_buf.copy_common_bytes_from_slice(src_buf)
+        dst_buf.copy_common_bytes_from_slice(src_buf, &mut token.downgrade())
     }
 
-    fn kfpath(&self, _id: usize, buf: UserSliceWo, _token: &mut CleanLockToken) -> Result<usize> {
+    fn kfpath(&self, _id: usize, buf: UserSliceWo, token: &mut CleanLockToken) -> Result<usize> {
         //TODO: construct useful path?
-        buf.copy_common_bytes_from_slice("/scheme/kernel.dtb/".as_bytes())
+        buf.copy_common_bytes_from_slice("/scheme/kernel.dtb/".as_bytes(), &mut token.downgrade())
     }
 
     fn kfstat(&self, id: usize, buf: UserSliceWo, token: &mut CleanLockToken) -> Result<()> {
-        let handles = HANDLES.read(token.token());
+        let mut handles = HANDLES.read(token.token());
+        let (handles, mut token) = handles.token_split();
+
         let handle = handles.get(id)?;
-        buf.copy_exactly(&match handle.kind {
-            HandleKind::RawData => {
-                let data = DATA.get().ok_or(Error::new(EBADFD))?;
-                Stat {
-                    st_mode: MODE_FILE,
-                    st_uid: 0,
-                    st_gid: 0,
-                    st_size: data.len().try_into().unwrap_or(u64::MAX),
-                    ..Default::default()
+        buf.copy_exactly(
+            &match handle.kind {
+                HandleKind::RawData => {
+                    let data = DATA.get().ok_or(Error::new(EBADFD))?;
+                    Stat {
+                        st_mode: MODE_FILE,
+                        st_uid: 0,
+                        st_gid: 0,
+                        st_size: data.len().try_into().unwrap_or(u64::MAX),
+                        ..Default::default()
+                    }
                 }
-            }
-            HandleKind::SchemeRoot => return Err(Error::new(EBADF)),
-        })?;
+                HandleKind::SchemeRoot => return Err(Error::new(EBADF)),
+            },
+            &mut token.downgrade(),
+        )?;
 
         Ok(())
     }
