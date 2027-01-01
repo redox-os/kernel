@@ -1,8 +1,8 @@
 use spin::Mutex;
 
-use crate::{memory::KernelMapper, percpu::PercpuBlock};
 #[cfg(feature = "x86_kvm_pv")]
-use crate::{sync::CleanLockToken, time};
+use crate::time;
+use crate::{memory::KernelMapper, percpu::PercpuBlock, sync::CleanLockToken};
 use core::{
     cell::Cell,
     sync::atomic::{AtomicBool, Ordering},
@@ -69,7 +69,8 @@ unsafe fn init_hpet() -> bool {
     }
 }
 
-pub unsafe fn init_noncore() {
+#[cfg_attr(not(feature = "x86_kvm_pv"), allow(unused_variables))]
+pub unsafe fn init_noncore(token: &mut CleanLockToken) {
     unsafe {
         debug!("Initializing system timer");
 
@@ -78,8 +79,6 @@ pub unsafe fn init_noncore() {
             debug!("TSC used as system clock source");
 
             if let Some(start) = tsc::wall_clock_at_zero() {
-                // SAFETY: No lock is held here during boot.
-                let mut token = CleanLockToken::new();
                 *time::START.lock(token.token()) = start;
                 debug!("Time set from the KVM wall clock");
             }

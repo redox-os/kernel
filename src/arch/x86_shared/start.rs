@@ -14,6 +14,7 @@ use crate::{
     devices::graphical_debug,
     percpu,
     startup::KernelArgs,
+    sync::CleanLockToken,
 };
 
 use crate::numa;
@@ -190,6 +191,10 @@ fn continue_after_kmain_stack(
     info!("Now on kmain stack");
     unsafe {
         let bootstrap = {
+            // SAFETY: `start` holds no locks when it jumps here and doesn't create a token. This
+            // one goes out of scope before `kmain` creates its own.
+            let mut token = CleanLockToken::new();
+
             #[cfg(target_arch = "x86_64")]
             crate::arch::alternative::early_init(true);
 
@@ -224,7 +229,7 @@ fn continue_after_kmain_stack(
             let _ = crate::arch::x86_64::cache_info::init();
 
             // Initialize all of the non-core devices not otherwise needed to complete initialization
-            device::init_noncore();
+            device::init_noncore(&mut token);
 
             args.bootstrap()
         };
